@@ -1535,11 +1535,43 @@ class TestPyShareAllFeatures(unittest.TestCase):
             main.HOST_NAME = saved_name
 
         with open(os.path.join(main.ASSET_DIR, "index.html"), encoding="utf-8") as f:
-            self.assertIn('onclick="promptDeviceName()"', f.read(), "P2P page has no way to name the device")
+            self.assertIn('data-action="renameDevice"', f.read(), "P2P page has no way to name the device")
         with open(os.path.join(main.ASSET_DIR, "p2p.js"), encoding="utf-8") as f:
             p2p = f.read()
         self.assertIn("name: getDeviceName()", p2p, "P2P join request does not carry the device name")
         print("  [PASS] Step 4.18: Host names this PC (chat, phones, restart-safe); P2P devices can be named")
+
+    def test_33_p2p_page_is_an_es_module_without_inline_handlers(self):
+        """P2P page: p2p.js loads as an ES module using the shared core, the markup has no inline on*= code,
+        and every action the markup names is registered (no dead buttons)."""
+        asset = lambda *parts: os.path.join(main.ASSET_DIR, *parts)
+        with open(asset("index.html"), encoding="utf-8") as f:
+            page = f.read()
+        with open(asset("p2p.js"), encoding="utf-8") as f:
+            p2p = f.read()
+
+        self.assertIn('<script type="module" src="p2p.js"></script>', page)
+        self.assertEqual(re.findall(r'\son[a-z]+="', page), [], "Inline event handlers left in index.html")
+        self.assertNotIn("onclick=", p2p, "p2p.js templates still generate inline handlers")
+        self.assertNotIn("jsArg(", p2p)
+
+        # Shared helpers come from the core modules, not local copies
+        for name in ("escapeHtml", "formatSize", "showToast", "getSmartIcon", "toggleTheme"):
+            self.assertNotRegex(p2p, r"\bfunction " + name + r"\b", f"p2p.js still defines its own {name}")
+        for module in ("html", "format", "icons", "toast", "theme", "actions"):
+            self.assertTrue(os.path.isfile(asset("js", "core", module + ".js")), f"missing js/core/{module}.js")
+            self.assertIn(f"./js/core/{module}.js", p2p)
+
+        # Every action the markup (and p2p.js templates) names must be registered
+        names = set(re.findall(r'data-(?:action|change|submit|backdrop)="([A-Za-z]+)"', page + p2p))
+        registry = p2p[p2p.index("registerActions({"):]
+        missing = sorted(n for n in names if not re.search(r"\b" + n + r"\s*:", registry))
+        self.assertEqual(missing, [], f"Actions used in markup but not registered: {missing}")
+
+        # The app serves the core modules with a JavaScript content type (required for modules)
+        with urllib.request.urlopen(f"{self.base_url}/js/core/toast.js", timeout=3) as res:
+            self.assertIn("javascript", res.headers.get("Content-Type", ""))
+        print("  [PASS] Step 5.1: P2P page is an ES module on the shared core, no inline handlers, no dead buttons")
 
 
 if __name__ == "__main__":
