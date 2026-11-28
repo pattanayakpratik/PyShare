@@ -937,7 +937,10 @@ function toggleUploadQueue(event, expand) {
 
 if (typeof document !== 'undefined') {
     document.addEventListener('click', (e) => {
-        if (e.target.closest && e.target.closest('.floating-queue.minimized')) toggleUploadQueue(null, true);
+        if (!e.target.closest) return;
+        // The arrow button toggles by itself (also when pages wire it through data-action delegation)
+        if (e.target.closest('.floating-queue-toggle')) return;
+        if (e.target.closest('.floating-queue.minimized')) toggleUploadQueue(null, true);
     });
 }
 
