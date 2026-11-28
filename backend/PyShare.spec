@@ -27,6 +27,12 @@ for wf in web_files:
         datas.append((full_path, 'web'))
         datas.append((full_path, '.'))
 
+# Shared ES modules (frontend/js/core/*.js) imported by the page scripts: copy the whole folder
+js_dir = os.path.join(web_dir, 'js')
+if os.path.isdir(js_dir):
+    for dest in ('frontend', 'web', '.'):
+        datas.append((js_dir, os.path.join(dest, 'js')))
+
 # Collect webview data and submodules
 webview_datas = collect_data_files('webview')
 webview_submodules = [s for s in collect_submodules('webview') if 'android' not in s]
