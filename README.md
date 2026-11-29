@@ -244,7 +244,7 @@ PyShare/
 │   ├── scripts.js        # Multi-file upload queue, SSE event stream & media preview
 │   ├── login.html        # 4-digit PIN authentication keypad with guide shortcut
 │   ├── guide.html        # Interactive visual How-To Guide & troubleshooting wizard
-│   ├── feedback.js       # Universal Feedback & Help modal, device diagnostics & GitHub Issue fallback
+│   ├── js/core/          # Shared ES modules: toasts, dialogs, navbar, feedback form, update check, actions
 │   ├── p2p.js            # WebRTC P2P chunking, transfer queue, drag-and-drop & keyboard PIN
 │   ├── peerjs.min.js     # Vendored PeerJS WebRTC data broker
 │   ├── qrcode.min.js     # Vendored client-side QR code generator

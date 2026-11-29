@@ -9,7 +9,7 @@ web_dir = os.path.join(root_dir, "frontend")
 web_files = [
     'index.html', 'landing.html', 'client.html', 'host.html', 'login.html', 'guide.html', '404.html',
     'styles.css', 'client_styles.css', 'host_styles.css',
-    'scripts.js', 'host_scripts.js', 'feedback.js', 'p2p.js',
+    'scripts.js', 'host_scripts.js', 'p2p.js', 'login.js', 'landing.js', 'guide.js',
     'peerjs.min.js', 'qrcode.min.js', 'manifest.json', 'sw.js',
     'app_icon.png', 'app_icon.ico'
 ]

@@ -22,5 +22,7 @@ frontend/host_styles.css
 frontend/client.html
 frontend/login.html
 frontend/landing.html
+frontend/landing.js
+frontend/login.js
 frontend/scripts.js
 frontend/sw.js
