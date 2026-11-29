@@ -10,6 +10,10 @@
     <meta name="theme-color" content="#141d2e">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <script>
+        try { var t = new URLSearchParams(location.search).get('theme') || localStorage.getItem('pyshare_theme');
+              if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t); } catch (e) {}
+    </script>
     <link rel="stylesheet" href="styles.css">
     <style>
         .guide-container {
@@ -319,7 +323,7 @@
         <!-- Top Navbar -->
         <nav class="navbar" style="padding: 8px 0;">
             <div class="nav-left">
-                <button class="icon-btn theme-toggle-btn" onclick="toggleTheme()" title="Toggle Theme" aria-label="Toggle Theme">
+                <button class="icon-btn theme-toggle-btn" data-action="toggleTheme" title="Toggle Theme" aria-label="Toggle Theme">
                     <svg class="theme-icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
                     </svg>
@@ -343,7 +347,7 @@
                 </div>
             </div>
             <div class="nav-right">
-                <button class="icon-btn" onclick="openFeedbackModal()" title="Help & Feedback" aria-label="Help and feedback" style="margin-right: 4px;">
+                <button class="icon-btn" data-action="openFeedback" title="Help & Feedback" aria-label="Help and feedback" style="margin-right: 4px;">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
                 </button>
                 <a href="/" class="btn-primary guide-open-app" style="padding: 6px 14px; font-size: 12px; text-decoration: none;">
@@ -585,7 +589,7 @@
             <p style="color: var(--text-sub); font-size: 13px; max-width: 480px; margin: 0 auto 16px; line-height: 1.5;">
                 We are actively improving PyShare. If you encountered any bugs, have questions, or want to suggest new features, share your thoughts!
             </p>
-            <button class="btn-primary" onclick="openFeedbackModal()" style="display: inline-flex; align-items: center; gap: 8px; padding: 10px 22px; font-size: 13px; border-radius: 10px;">
+            <button class="btn-primary" data-action="openFeedback" style="display: inline-flex; align-items: center; gap: 8px; padding: 10px 22px; font-size: 13px; border-radius: 10px;">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="btn-svg-icon" style="margin-right:0;"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
                 <span>Give Feedback &amp; Report Issue</span>
             </button>
@@ -600,24 +604,6 @@
 
     </div>
 
-    <script>
-        // Theme Switcher Logic
-        (function initTheme() {
-            const urlTheme = new URLSearchParams(window.location.search).get('theme');
-            const saved = urlTheme || localStorage.getItem('pyshare_theme') || document.documentElement.getAttribute('data-theme') || 'dark';
-            document.documentElement.setAttribute('data-theme', saved);
-            if (urlTheme) {
-                try { localStorage.setItem('pyshare_theme', urlTheme); } catch(e) {}
-            }
-        })();
-
-        function toggleTheme() {
-            const cur = document.documentElement.getAttribute('data-theme');
-            const target = cur === 'dark' ? 'light' : 'dark';
-            document.documentElement.setAttribute('data-theme', target);
-            localStorage.setItem('pyshare_theme', target);
-        }
-    </script>
-    <script src="feedback.js"></script>
+    <script type="module" src="guide.js"></script>
 </body>
 </html>

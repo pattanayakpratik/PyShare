@@ -471,11 +471,11 @@
                 <!-- Right Panel: Upload Dropzone & Files Manager -->
                 <div class="p2p-right-panel">
                     <!-- Upload Dropzone -->
-                    <div class="client-upload-card card-panel" id="hostDropZone" data-action="pickFiles" data-input="hostFileInput" role="button" tabindex="0" style="padding: 24px 16px;">
+                    <div class="client-upload-card card-panel" id="hostDropZone" data-action="pickFiles" data-target="hostFileInput" role="button" tabindex="0" style="padding: 24px 16px;">
                         <div class="cloud-icon" style="margin-bottom: 8px;"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg></div>
                         <h3 style="font-size: 15px; font-weight: 700; margin-bottom: 4px;">Send Files to Peer</h3>
                         <p style="font-size: 11px; color: var(--text-sub); margin-bottom: 12px;">Drag &amp; drop files here, or click to browse</p>
-                        <button class="btn-primary" type="button" style="pointer-events: none; padding: 8px 20px; font-size: 12px;">
+                        <button class="btn-primary" type="button" tabindex="-1" aria-hidden="true" style="pointer-events: none; padding: 8px 20px; font-size: 12px;">
                             Browse Files
                         </button>
                         <input type="file" id="hostFileInput" multiple hidden data-change="sendPickedFiles">
@@ -547,11 +547,11 @@
             <div class="p2p-studio-layout">
                 <!-- Left Panel: Send to Host Card -->
                 <div class="p2p-left-panel">
-                    <div class="client-upload-card card-panel" id="clientDropZone" data-action="pickFiles" data-input="clientFileInput" role="button" tabindex="0" style="padding: 24px 16px; height: 100%; box-sizing: border-box;">
+                    <div class="client-upload-card card-panel" id="clientDropZone" data-action="pickFiles" data-target="clientFileInput" role="button" tabindex="0" style="padding: 24px 16px; height: 100%; box-sizing: border-box;">
                         <div class="cloud-icon" style="margin-bottom: 8px;"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg></div>
                         <h3 style="font-size: 15px; font-weight: 700; margin-bottom: 4px;">Send Files to Host</h3>
                         <p style="font-size: 11px; color: var(--text-sub); margin-bottom: 12px;">Drag &amp; drop files here, or click to browse</p>
-                        <button class="btn-primary" type="button" style="pointer-events: none; padding: 8px 20px; font-size: 12px;">
+                        <button class="btn-primary" type="button" tabindex="-1" aria-hidden="true" style="pointer-events: none; padding: 8px 20px; font-size: 12px;">
                             Browse Files
                         </button>
                         <input type="file" id="clientFileInput" multiple hidden data-change="sendPickedFiles">
@@ -642,6 +642,5 @@
     <script src="qrcode.min.js"></script>
     <script src="peerjs.min.js"></script>
     <script type="module" src="p2p.js"></script>
-    <script src="feedback.js"></script>
 </body>
 </html>

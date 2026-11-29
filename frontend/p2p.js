@@ -7,8 +7,9 @@ import { escapeHtml } from './js/core/html.js';
 import { formatSize, getCategory } from './js/core/format.js';
 import { getSmartIcon } from './js/core/icons.js';
 import { showToast } from './js/core/toast.js';
-import { applySavedTheme, toggleTheme } from './js/core/theme.js';
+import { applySavedTheme } from './js/core/theme.js';
 import { registerActions } from './js/core/actions.js';
+import { showPyShareConfirm, showPySharePrompt, closeNavMenu } from './js/core/shell.js';
 
 applySavedTheme();
 
@@ -1328,16 +1329,10 @@ window.addEventListener('DOMContentLoaded', () => {
 
 // --- PAGE ACTIONS ---
 // Everything the markup can trigger (index.html data-action / data-change / data-submit / data-backdrop)
-const closeMenu = () => { if (typeof closeNavMenu === 'function') closeNavMenu(); };
+const closeMenu = () => closeNavMenu();
 registerActions({
-    // Navbar & menu (menu helpers live in feedback.js)
-    toggleTheme: () => toggleTheme(),
-    toggleMenu: (el, e) => toggleNavMenu(e),
-    reload: () => location.reload(),
+    // Page-specific menu items (shared navbar/menu actions are registered by js/core/shell.js)
     openClipboard: () => { document.getElementById('clipboardModal').classList.add('open'); closeMenu(); },
-    openFeedback: () => { openFeedbackModal(); closeMenu(); },
-    checkUpdates: () => { checkForUpdates(true); closeMenu(); },
-    downloadDesktopApp: (el, e) => downloadDesktopApp(e),
     renameDevice: () => promptDeviceName(),
 
     // Rooms
@@ -1349,7 +1344,7 @@ registerActions({
     keypadBack: () => keypadBack(),
 
     // Files
-    pickFiles: (el) => document.getElementById(el.dataset.input).click(),
+    pickFiles: (el) => document.getElementById(el.dataset.target).click(),
     sendPickedFiles: (el) => sendFiles(el.files),
     preview: (el, e) => { e.preventDefault(); openPreviewBlobById(el.dataset.fileId); },
     requestFile: (el) => requestFileFromHost(el.dataset.fileId),
@@ -1359,5 +1354,4 @@ registerActions({
     closeClipboard: () => document.getElementById('clipboardModal').classList.remove('open'),
     sendClipboard: () => sendClipboardP2P(),
     copyClipboardText: () => copyClipboardText(),
-    toggleUploadQueue: (el, e) => toggleUploadQueue(e),
 });
