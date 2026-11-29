@@ -398,6 +398,8 @@ class TestPyShareAllFeatures(unittest.TestCase):
         self.assertTrue(os.path.isfile(login_path), "login.html missing")
         with open(login_path, "r", encoding="utf-8") as f:
             content = f.read()
+        with open(os.path.join(main.ASSET_DIR, "login.js"), "r", encoding="utf-8") as f:
+            content += f.read()   # the page's script moved into the login.js module
 
         self.assertIn("qrScannerModal", content, "Missing qrScannerModal in login.html")
         self.assertIn("openQrScanner", content, "Missing openQrScanner function in login.html")
@@ -863,10 +865,9 @@ class TestPyShareAllFeatures(unittest.TestCase):
             self.assertEqual(sdata2.get("status"), "declined")
 
         # Verify frontend/login.html uses showPyShareAlert in knock wait and polling flow
-        login_html_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "login.html")
-        with open(login_html_path, "r", encoding="utf-8") as f:
-            login_html = f.read()
-        self.assertIn("showPyShareAlert", login_html)
+        with open(os.path.join(main.ASSET_DIR, "login.js"), "r", encoding="utf-8") as f:
+            login_js = f.read()
+        self.assertIn("showPyShareAlert", login_js)
 
         print("  [PASS] Step 4.7: Zero-click knock join request, host notification, and acceptance flow verified")
 
@@ -1048,13 +1049,11 @@ class TestPyShareAllFeatures(unittest.TestCase):
         self.assertIn("transport=tcp", p2p_code, "TCP TURN fallback relay missing in p2p.js")
         self.assertIn("getIceServers", p2p_code, "Dynamic ICE config helper missing in p2p.js")
 
-        # 5. Verify frontend/login.html contains escapeHtml definition used by pollLanRooms
-        login_html_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "login.html")
-        self.assertTrue(os.path.isfile(login_html_path))
-        with open(login_html_path, "r", encoding="utf-8") as f:
+        # 5. login.js escapes LAN beacon data with the shared escapeHtml used by pollLanRooms
+        with open(os.path.join(main.ASSET_DIR, "login.js"), "r", encoding="utf-8") as f:
             login_code = f.read()
-        self.assertIn("function escapeHtml(", login_code, "escapeHtml helper missing in login.html")
-        self.assertIn("pollLanRooms", login_code, "pollLanRooms helper missing in login.html")
+        self.assertIn("import { escapeHtml } from './js/core/html.js'", login_code, "login.js must use the shared escapeHtml")
+        self.assertIn("pollLanRooms", login_code, "pollLanRooms helper missing in login.js")
 
         print("  [PASS] Step 4.10: LAN room auto-discovery beacon and WebRTC TURN relay fallback verified")
 
@@ -1384,7 +1383,7 @@ class TestPyShareAllFeatures(unittest.TestCase):
         # Host page reacts to the event; the guest page withdraws the knock when it is left
         with open(os.path.join(main.ASSET_DIR, "host_scripts.js"), encoding="utf-8") as f:
             self.assertIn("addEventListener('join_request_closed'", f.read())
-        with open(os.path.join(main.ASSET_DIR, "login.html"), encoding="utf-8") as f:
+        with open(os.path.join(main.ASSET_DIR, "login.js"), encoding="utf-8") as f:
             login = f.read()
         self.assertIn("addEventListener('pagehide'", login)
         self.assertIn("sendBeacon('/api/join/cancel'", login)
@@ -1449,7 +1448,7 @@ class TestPyShareAllFeatures(unittest.TestCase):
             client = f.read()
         self.assertNotIn("getElementById('floatingQueue').style.display='none'", client,
                          "Queue 'minimize' still hides it with no way back")
-        self.assertIn('onclick="toggleUploadQueue(event)"', client)
+        self.assertIn('data-action="toggleUploadQueue"', client)
         print("  [PASS] Step 2.6: Concurrent uploads show one steady Host bar; queue minimizes instead of vanishing")
 
     def test_31_custom_404_page_for_browsers_only(self):
@@ -1564,7 +1563,10 @@ class TestPyShareAllFeatures(unittest.TestCase):
 
         # Every action the markup (and p2p.js templates) names must be registered
         names = set(re.findall(r'data-(?:action|change|submit|backdrop)="([A-Za-z]+)"', page + p2p))
-        registry = p2p[p2p.index("registerActions({"):]
+        # p2p.js registers the page's actions; js/core/shell.js the shared navbar/menu ones
+        with open(asset("js", "core", "shell.js"), encoding="utf-8") as f:
+            shell = f.read()
+        registry = p2p[p2p.index("registerActions({"):] + shell
         missing = sorted(n for n in names if not re.search(r"\b" + n + r"\s*:", registry))
         self.assertEqual(missing, [], f"Actions used in markup but not registered: {missing}")
 
@@ -1572,6 +1574,163 @@ class TestPyShareAllFeatures(unittest.TestCase):
         with urllib.request.urlopen(f"{self.base_url}/js/core/toast.js", timeout=3) as res:
             self.assertIn("javascript", res.headers.get("Content-Type", ""))
         print("  [PASS] Step 5.1: P2P page is an ES module on the shared core, no inline handlers, no dead buttons")
+
+    def test_34_host_and_phone_pages_are_es_modules_without_inline_handlers(self):
+        """Host and phone pages: scripts.js / host_scripts.js load as ES modules on the shared core, no inline
+        on*= code or inline <script> blocks remain, and every action the markup names has a handler."""
+        read = lambda name: open(os.path.join(main.ASSET_DIR, name), encoding="utf-8").read()
+        scripts, host_js = read("scripts.js"), read("host_scripts.js")
+        shell = read(os.path.join("js", "core", "shell.js"))   # shared navbar/menu actions
+
+        def registered(code):
+            out = set()
+            for block in re.findall(r"registerActions\(\{(.*?)\n\}\);", code, re.S):
+                out |= set(re.findall(r"^\s*([A-Za-z]+)\s*:", block, re.M))
+            return out
+
+        pages = {
+            "client.html": ('<script type="module" src="scripts.js"></script>', scripts, registered(scripts) | registered(shell)),
+            "host.html": ('<script type="module" src="host_scripts.js"></script>', scripts + host_js,
+                          registered(scripts) | registered(host_js) | registered(shell)),
+        }
+        for page, (tag, code, handlers) in pages.items():
+            html = read(page)
+            self.assertIn(tag, html, f"{page} does not load its module")
+            self.assertEqual(re.findall(r'\son[a-z]+="', html), [], f"Inline event handlers left in {page}")
+            self.assertEqual(re.findall(r"<script>\s*function", html), [], f"Inline <script> functions left in {page}")
+            used = set(re.findall(r'data-(?:action|change|submit|backdrop|input)="([A-Za-z]+)"', html + code))
+            self.assertEqual(sorted(used - handlers), [], f"{page}: actions without a handler")
+
+        for name, code in (("scripts.js", scripts), ("host_scripts.js", host_js)):
+            self.assertNotIn("onclick=", code, f"{name} templates still generate inline handlers")
+            self.assertNotIn("jsArg(", code)
+            for helper in ("escapeHtml", "formatSize", "formatEta", "showToast", "getSmartIcon", "toggleTheme"):
+                self.assertNotRegex(code, r"\bfunction " + helper + r"\b", f"{name} still defines its own {helper}")
+        self.assertIn("from './scripts.js'", host_js, "host_scripts.js should import what it needs from scripts.js")
+        print("  [PASS] Step 5.2: Host & phone pages are ES modules on the shared core, no inline handlers, no dead buttons")
+
+    def test_35_stalled_upload_is_discarded(self):
+        """A phone that drops off Wi-Fi mid-upload can leave the connection open but silent. The server must
+        give up after UPLOAD_STALL_TIMEOUT: clear it from the Host's bar, delete the partial file, log it."""
+        saved_timeout = main.UPLOAD_STALL_TIMEOUT
+        main.UPLOAD_STALL_TIMEOUT = 1
+        main.upload_status.clear()
+        main.upload_batches.clear()
+        name = "stalled-video.mp4"
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            sock.sendall((f"POST / HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nX-File-Name: {name}\r\n"
+                          f"Content-Type: application/octet-stream\r\nContent-Length: {1024 * 1024}\r\n\r\n").encode())
+            sock.sendall(b"\0" * 65536)          # some data, then silence with the connection still open
+            time.sleep(0.5)
+            with main.state_lock:
+                self.assertEqual(len(main.upload_status), 1, "Upload did not start")
+            deadline = time.time() + 6
+            while time.time() < deadline:
+                with main.state_lock:
+                    if not main.upload_status:
+                        break
+                time.sleep(0.1)
+            with main.state_lock:
+                self.assertEqual(main.upload_status, {}, "Stalled upload still shown as in flight")
+            leftovers = [f for f in os.listdir(main.UPLOAD_DIR) if f.startswith("stalled-video")]
+            self.assertEqual(leftovers, [], "Partial file left behind")
+            self.assertTrue(any("Upload stopped" in e.get("msg", "") and name in e.get("msg", "") for e in main.pop_events()),
+                            "Stall not logged in Activity")
+        finally:
+            sock.close()
+            main.UPLOAD_STALL_TIMEOUT = saved_timeout
+            main.upload_status.clear()
+            main.upload_batches.clear()
+        print("  [PASS] Step 2.7: Stalled uploads are discarded after the timeout (no endless 'Receiving')")
+
+    def test_36_every_page_is_module_based_without_inline_handlers(self):
+        """All pages: no inline on*= handlers, no inline script functions, no feedback.js; each page's module
+        graph (page module + everything it imports) registers every action its markup and templates name."""
+        root = main.ASSET_DIR
+        read = lambda rel: open(os.path.join(root, rel), encoding="utf-8").read()
+        self.assertFalse(os.path.exists(os.path.join(root, "feedback.js")), "feedback.js should be split into js/core modules")
+
+        def module_graph(entry):
+            seen, todo = set(), [entry]
+            while todo:
+                rel = os.path.normpath(todo.pop()).replace("\\", "/")
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                for imp in re.findall(r"^\s*(?:import|export)\s[^'\n]*?from\s+'(\.[^']+)'|^\s*import\s+'(\.[^']+)'", read(rel), re.M):
+                    target = imp[0] or imp[1]
+                    todo.append(os.path.join(os.path.dirname(rel), target))
+            return seen
+
+        def registered(code):
+            out = set()
+            for block in re.findall(r"registerActions\(\{(.*?)\n\}\);", code, re.S):
+                out |= set(re.findall(r"^\s*([A-Za-z]+)\s*:", block, re.M))
+            # one-line form: registerActions({ name: ... });
+            out |= set(re.findall(r"registerActions\(\{\s*([A-Za-z]+)\s*:", code))
+            return out
+
+        pages = {"index.html": "p2p.js", "client.html": "scripts.js", "host.html": "host_scripts.js",
+                 "login.html": "login.js", "landing.html": "landing.js", "guide.html": "guide.js"}
+        for page, entry in pages.items():
+            html = read(page)
+            self.assertIn(f'<script type="module" src="{entry}"></script>', html, f"{page} must load {entry} as a module")
+            self.assertNotIn("feedback.js", html)
+            self.assertEqual(re.findall(r'\son[a-z]+="', html), [], f"Inline handlers left in {page}")
+            self.assertEqual(re.findall(r"<script>(?:(?!</script>).)*\bfunction\b", html, re.S), [], f"Inline script functions left in {page}")
+            graph = module_graph(entry)
+            code = "".join(read(m) for m in graph)
+            code = re.sub(r"(?m)^\s*//.*$", "", code)   # ignore comments (e.g. the data-action docs in actions.js)
+            self.assertNotRegex(code, r"\son(?:click|change|input|submit|error)=", f"{page}: a module still generates inline handlers")
+            used = set(re.findall(r'data-(?:action|change|submit|backdrop|input)="([A-Za-z]+)"', html + code))
+            used |= set(re.findall(r"dataset\.backdrop = '([A-Za-z]+)'", code))
+            missing = sorted(used - registered(code))
+            self.assertEqual(missing, [], f"{page}: actions with no handler {missing}")
+        print("  [PASS] Step 5.3: Every page is module-based: no inline handlers, no feedback.js, no dead buttons")
+
+    def test_37_refused_requests_never_reset_the_connection(self):
+        """When the server answers before reading the request body (e.g. a refused request), it must still read
+        the body before closing; otherwise Windows resets the connection and the client loses the answer.
+        The body arriving a moment after the headers (as http.client sends it) used to reset every time."""
+        import http.client
+
+        def read_status(sock):
+            data = b""
+            while b"\r\n" not in data:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            return data.split(b"\r\n", 1)[0].decode(errors="replace")
+
+        body = b'{"auto_clipboard": false}'
+        statuses = []
+        for _ in range(20):
+            sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            try:
+                sock.sendall((f"POST /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nX-Forwarded-For: 10.37.0.1\r\n"
+                              f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode())
+                time.sleep(0.05)          # body follows the headers a moment later
+                sock.sendall(body)
+                time.sleep(0.1)           # client reads a little later
+                statuses.append(read_status(sock))
+            except (ConnectionResetError, ConnectionAbortedError) as e:
+                statuses.append(type(e).__name__)
+            finally:
+                sock.close()
+        bad = [s for s in statuses if not s.startswith("HTTP/1.1 40")]
+        self.assertEqual(bad, [], f"Refused requests lost their answer: {bad[:3]}")
+
+        # A large body to a refused endpoint still gets the refusal back
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("POST", "/api/settings", body=b"x" * (5 * 1024 * 1024),
+                         headers={"X-Forwarded-For": "10.37.0.2", "Content-Type": "application/octet-stream"})
+            self.assertIn(conn.getresponse().status, (401, 403))
+        finally:
+            conn.close()
+        print("  [PASS] Step 6.1: Refused requests always get their answer (no connection resets)")
 
 
 if __name__ == "__main__":
