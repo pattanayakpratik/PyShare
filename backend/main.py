@@ -317,6 +317,9 @@ events_queue = []
 upload_status = {}    # transfer id -> {"filename", "current", "total", "batch", "started"}
 upload_batches = {}   # "ip|batch id" -> {"files", "bytes"} the phone announced + {"done_files", "done_bytes"}
 UPLOAD_BATCH_GRACE = 5  # seconds a batch outlives its last file, so the next queued file continues its count
+# A phone that drops off Wi-Fi mid-upload can leave the connection open but silent. Without a limit the
+# server would wait for the rest of the file forever and the Host would show "Receiving" forever.
+UPLOAD_STALL_TIMEOUT = 60  # seconds without any data before a partial upload is discarded
 _last_upload_broadcast = 0.0
 
 # --- JOIN REQUESTS QUEUE (Host Approval / Knock-to-Enter) ---
@@ -1339,8 +1342,92 @@ def get_connected_peers():
     return peers
 
 
+class _RequestBody:
+    """The request body as a handler sees it: reads stop at Content-Length and are counted, so whatever the
+    handler leaves unread can be drained afterwards (see FinalFileHandler.discard_unread_body)."""
+
+    def __init__(self, raw, length):
+        self.raw = raw
+        self.remaining = length
+
+    def _take(self, read, size):
+        if self.remaining <= 0:
+            return b''
+        if size is None or size < 0 or size > self.remaining:
+            size = self.remaining
+        data = read(size)
+        self.remaining -= len(data)
+        return data
+
+    def read(self, size=-1):
+        return self._take(self.raw.read, size)
+
+    def read1(self, size=-1):
+        return self._take(self.raw.read1, size)
+
+    def readline(self, size=-1):
+        return self._take(self.raw.readline, size)
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
 class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    MAX_BODY_DRAIN = 1024 * 1024   # unread body bytes we swallow to keep the connection healthy
+
+    def parse_request(self):
+        ok = super().parse_request()
+        if ok:
+            try:
+                length = max(0, int(self.headers.get('Content-Length') or 0))
+            except ValueError:
+                length = 0
+            self.rfile = _RequestBody(self.rfile, length)
+        return ok
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        finally:
+            self.discard_unread_body()
+
+    def discard_unread_body(self):
+        """A response can go out before the whole body was read (a refused request, an early error). Closing
+        or reusing the connection with unread bytes makes Windows reset it, and the client then loses the
+        response (and on keep-alive the leftovers would be read as the next request). So read the rest
+        first; a body too big to swallow ends the connection instead, after the response has been sent."""
+        body = self.rfile
+        if not isinstance(body, _RequestBody):
+            return
+        self.rfile = body.raw
+        if body.remaining <= 0:
+            return
+        if body.remaining > self.MAX_BODY_DRAIN:
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_WR)   # response is out; tell the client we're done
+            except OSError:
+                pass
+        budget = min(body.remaining, self.MAX_BODY_DRAIN * 8)
+        previous_timeout = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(3)
+            read = body.raw.read1 if hasattr(body.raw, 'read1') else body.raw.read
+            while budget > 0:
+                chunk = read(min(budget, 65536))
+                if not chunk:
+                    break
+                budget -= len(chunk)
+        except OSError:
+            self.close_connection = True
+        finally:
+            try:
+                self.connection.settimeout(previous_timeout)
+            except OSError:
+                pass
+        if budget > 0:
+            self.close_connection = True
     disable_nagle_algorithm = True
     wbufsize = 0            # Unbuffered socket writes so downloads never stall at 99%
     rbufsize = 1048576      # 1MB socket read buffer for high-throughput uploads
@@ -2868,6 +2955,8 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
 
             last_status_time = 0
             read_fn = self.rfile.read1 if hasattr(self.rfile, 'read1') else self.rfile.read
+            previous_timeout = self.connection.gettimeout()
+            self.connection.settimeout(UPLOAD_STALL_TIMEOUT)   # each read may wait at most this long for data
             try:
                 with open(part_path, 'wb', buffering=1048576) as f:
                     while remain > 0:
@@ -2901,7 +2990,9 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
                     except Exception:
                         pass
                 raise e
-            
+            finally:
+                self.connection.settimeout(previous_timeout)
+                        
             if transfer_id:
                 finish_upload(transfer_id, ok=True)
                 publish_upload_progress(force=True)
@@ -2976,6 +3067,10 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
             if transfer_id:
                 finish_upload(transfer_id, ok=False)
                 publish_upload_progress(force=True)
+            if isinstance(e, TimeoutError):   # socket.timeout: the sender went silent mid-upload
+                add_event(f"Upload stopped (no data for {UPLOAD_STALL_TIMEOUT}s): {actual_fn if 'actual_fn' in locals() else 'file'}")
+                self.close_connection = True   # nobody is listening for a reply
+                return
             self.send_error(500, str(e))
 
 # --- SERVER CONTROLLER ---
