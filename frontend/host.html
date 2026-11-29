@@ -8,6 +8,10 @@
     <link rel="apple-touch-icon" href="app_icon.png">
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#141d2e">
+    <script>
+        try { var t = new URLSearchParams(location.search).get('theme') || localStorage.getItem('pyshare_theme');
+              if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t); } catch (e) {}
+    </script>
     <link rel="stylesheet" href="styles.css">
     <link rel="stylesheet" href="host_styles.css">
 </head>
@@ -17,7 +21,7 @@
         <!-- Top Navbar -->
         <nav class="navbar">
             <div class="nav-left">
-                <button class="icon-btn theme-toggle-btn" onclick="toggleTheme()" title="Toggle Theme" aria-label="Toggle Theme">
+                <button class="icon-btn theme-toggle-btn" data-action="toggleTheme" title="Toggle Theme" aria-label="Toggle Theme">
                     <svg class="theme-icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
                     </svg>
@@ -46,7 +50,7 @@
             </div>
             <div class="nav-right">
                 <div class="nav-dropdown">
-                    <button class="icon-btn nav-menu-btn" id="navMenuBtn" onclick="toggleNavMenu(event)" aria-label="Menu" title="Menu">
+                    <button class="icon-btn nav-menu-btn" id="navMenuBtn" data-action="toggleMenu" aria-label="Menu" title="Menu">
                         <svg class="menu-icon-bars" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                             <line x1="3" y1="6" x2="21" y2="6"></line>
                             <line x1="3" y1="12" x2="21" y2="12"></line>
@@ -54,7 +58,7 @@
                         </svg>
                     </button>
                     <div class="nav-dropdown-menu" id="navDropdownMenu">
-                        <button class="nav-dropdown-item" onclick="location.reload()">
+                        <button class="nav-dropdown-item" data-action="reload">
                             <svg class="dropdown-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
                             <span>Refresh App</span>
                         </button>
@@ -70,17 +74,17 @@
                             <svg class="dropdown-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
                             <span>How-To Guide</span>
                         </a>
-                        <button class="nav-dropdown-item" onclick="openFeedbackModal(); closeNavMenu();">
+                        <button class="nav-dropdown-item" data-action="openFeedback">
                             <svg class="dropdown-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
                             <span>Help &amp; Feedback</span>
                         </button>
-                        <button class="nav-dropdown-item" onclick="checkForUpdates(true); closeNavMenu();">
+                        <button class="nav-dropdown-item" data-action="checkUpdates">
                             <svg class="dropdown-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
                             <span>Check for Updates</span>
                             <span class="update-badge" id="navUpdateBadge" style="display:none; margin-left:auto; background:var(--accent-cyan); color:#000; font-size:10px; font-weight:700; padding:2px 6px; border-radius:10px;">NEW</span>
                         </button>
                         <div class="nav-dropdown-divider"></div>
-                        <button class="nav-dropdown-item danger" onclick="disconnectServer(); closeNavMenu();">
+                        <button class="nav-dropdown-item danger" data-action="shutdownServer">
                             <svg class="dropdown-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path><line x1="12" y1="2" x2="12" y2="12"></line></svg>
                             <span>Shutdown Server</span>
                         </button>
@@ -94,10 +98,10 @@
             <div class="status-pill" style="display:inline-flex; align-items:center; gap:6px;">
                 <span class="status-dot"></span>
                 <span>Server: <strong id="host-ip" style="color:var(--text-main); font-family:monospace;">Detecting...</strong></span>
-                <button type="button" class="privacy-toggle-btn" onclick="toggleHostIpVisibility(event)" title="Hide or reveal IP" style="padding:2px 6px;">
+                <button type="button" class="privacy-toggle-btn" data-action="toggleHostIp" title="Hide or reveal IP" style="padding:2px 6px;">
                     <span id="hostIpEyeIcon"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg></span>
                 </button>
-                <button type="button" class="privacy-toggle-btn" onclick="copyHostIp()" title="Copy server URL" style="padding:2px 6px;">
+                <button type="button" class="privacy-toggle-btn" data-action="copyHostIp" title="Copy server URL" style="padding:2px 6px;">
                     <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>
                 </button>
             </div>
@@ -110,7 +114,7 @@
             <div class="connect-hub-card card-panel">
                 <div class="hub-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg> Connect Device
                     <!-- This PC's name, as phones see it in chat and "Connected to …" -->
-                    <button type="button" class="host-name-chip" onclick="promptRenameHost()" title="Rename this PC" aria-label="Rename this PC">
+                    <button type="button" class="host-name-chip" data-action="renameHost" title="Rename this PC" aria-label="Rename this PC">
                         <span data-host-name>Host (PC)</span>
                         <svg class="host-name-edit" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
                     </button>
@@ -125,7 +129,7 @@
                         </span>
                         <span id="tunnel-mode-sub" class="network-mode-sub">Same network only</span>
                     </div>
-                    <button id="btnToggleTunnel" class="btn-secondary btn-compact" onclick="toggleTunnel()" title="Share over 4G/5G mobile data or a different Wi-Fi">
+                    <button id="btnToggleTunnel" class="btn-secondary btn-compact" data-action="toggleTunnel" title="Share over 4G/5G mobile data or a different Wi-Fi">
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
                         <span id="btnTunnelText">Go online</span>
                     </button>
@@ -138,10 +142,10 @@
                 </div>
 
                 <div class="qr-white-card">
-                    <img src="/api/qr" class="qr-code-img" alt="QR code: scan with a phone to connect" onerror="if ((this.dataset.retries = (+this.dataset.retries || 0) + 1) <= 5) setTimeout(() => { this.src = '/api/qr?t=' + Date.now(); }, 1000);">
+                    <img src="/api/qr" class="qr-code-img" alt="QR code: scan with a phone to connect">
                 </div>
                 <div class="qr-caption">Scan with a phone camera to connect</div>
-                <div id="tunnel-url-badge" class="tunnel-url-badge" style="display: none;" onclick="copyTunnelUrl()" title="Click to copy public link">
+                <div id="tunnel-url-badge" class="tunnel-url-badge" style="display: none;" data-action="copyTunnelUrl" title="Click to copy public link">
                     <span id="tunnel-url-text">https://...</span> <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>
                 </div>
 
@@ -150,9 +154,9 @@
                     <div class="pin-meta-row">
                         <span id="pin-mode-label" class="pin-mode-label">
                             <span>PIN code</span>
-                            <button id="btnPinModeToggle" class="pin-mode-btn" onclick="togglePinMode()" title="Toggle between rotating and static PIN" aria-label="PIN settings"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+                            <button id="btnPinModeToggle" class="pin-mode-btn" data-action="togglePinMode" title="Toggle between rotating and static PIN" aria-label="PIN settings"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
                         </span>
-                        <span id="pin-timer-text" class="pin-ttl-countdown" onclick="togglePinMode()" title="Click to toggle rotating vs static PIN">30s</span>
+                        <span id="pin-timer-text" class="pin-ttl-countdown" data-action="togglePinMode" title="Click to toggle rotating vs static PIN">30s</span>
                     </div>
                     <div id="live-pin" class="pin-number-text">----</div>
                     <div id="pin-timer-bar" class="pin-timer-line"></div>
@@ -173,16 +177,16 @@
             </div>
 
             <!-- Add to Shared (drop zone) -->
-            <div class="upload-dropzone-card card-panel" id="dropZone" onclick="document.getElementById('fileInput').click()">
+            <div class="upload-dropzone-card card-panel" id="dropZone" data-action="pickFiles" data-target="fileInput">
                 <div class="upload-main-icon"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></div>
                 <h2 class="upload-heading">Add to Shared</h2>
                 <p class="upload-subheading" title="Files are shared from where they are; nothing is copied">Drop files or folders anywhere</p>
                 <div class="upload-actions">
-                    <button class="btn-primary" type="button" onclick="event.stopPropagation(); document.getElementById('fileInput').click()">Select Files</button>
-                    <button class="btn-secondary" type="button" onclick="event.stopPropagation(); document.getElementById('folderInput').click()" title="Select a folder">Folder</button>
+                    <button class="btn-primary" type="button" data-action="pickFiles" data-target="fileInput">Select Files</button>
+                    <button class="btn-secondary" type="button" data-action="pickFiles" data-target="folderInput" title="Select a folder">Folder</button>
                 </div>
-                <input type="file" id="fileInput" multiple hidden onchange="handleFilesHost(this.files)">
-                <input type="file" id="folderInput" webkitdirectory directory multiple hidden onchange="handleFilesHost(this.files)">
+                <input type="file" id="fileInput" multiple hidden data-change="addToShared">
+                <input type="file" id="folderInput" webkitdirectory directory multiple hidden data-change="addToShared">
             </div>
         </div>
 
@@ -197,10 +201,10 @@
                         <span id="receivedCount" class="count-badge">0</span>
                     </div>
                     <div class="panel-actions">
-                        <button class="btn-icon refresh-btn" onclick="loadFiles()" title="Refresh" aria-label="Refresh received files">
+                        <button class="btn-icon refresh-btn" data-action="refreshFiles" title="Refresh" aria-label="Refresh received files">
                             <svg class="btn-svg-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
                         </button>
-                        <button class="btn-icon" onclick="fetch('/api/open?folder=received')" title="Open folder in File Explorer" aria-label="Open received folder">
+                        <button class="btn-icon" data-action="openFolder" data-folder="received" title="Open folder in File Explorer" aria-label="Open received folder">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
                         </button>
                         <a href="/api/zip?folder=received" class="btn-secondary btn-compact" title="Download all received files as one ZIP">
@@ -210,7 +214,7 @@
                     </div>
                 </div>
 
-                <input type="search" id="searchMobile" class="search-input-box search-compact" placeholder="Search received files" aria-label="Search received files" oninput="renderMobileFiles()">
+                <input type="search" id="searchMobile" class="search-input-box search-compact" placeholder="Search received files" aria-label="Search received files" data-input="filterReceived">
 
                 <div class="file-scroll-area">
                     <ul id="mobile-list" class="file-list">
@@ -228,10 +232,10 @@
                         <span id="sharedCount" class="count-badge">0</span>
                     </div>
                     <div class="panel-actions">
-                        <button class="btn-icon refresh-btn" onclick="loadFiles()" title="Refresh" aria-label="Refresh shared files">
+                        <button class="btn-icon refresh-btn" data-action="refreshFiles" title="Refresh" aria-label="Refresh shared files">
                             <svg class="btn-svg-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
                         </button>
-                        <button class="btn-icon" onclick="fetch('/api/open?folder=shared')" title="Open folder in File Explorer" aria-label="Open shared folder">
+                        <button class="btn-icon" data-action="openFolder" data-folder="shared" title="Open folder in File Explorer" aria-label="Open shared folder">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
                         </button>
                         <a href="/api/zip?folder=shared" class="btn-secondary btn-compact" title="Download all shared files as one ZIP">
@@ -241,7 +245,7 @@
                     </div>
                 </div>
 
-                <input type="search" id="searchPC" class="search-input-box search-compact" placeholder="Search shared files" aria-label="Search shared files" oninput="renderPCFiles()">
+                <input type="search" id="searchPC" class="search-input-box search-compact" placeholder="Search shared files" aria-label="Search shared files" data-input="filterShared">
 
                 <div class="file-scroll-area">
                     <ul id="file-list" class="file-list">
@@ -255,16 +259,16 @@
         <div class="col-hub">
             <div class="hub-bottom-card card-panel">
                 <div class="hub-tabs" role="tablist">
-                    <button id="tabBtnLog" class="hub-tab active" onclick="switchHubTab('log')" role="tab">
+                    <button id="tabBtnLog" class="hub-tab active" data-action="switchTab" data-tab="log" role="tab">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
                         <span>Activity</span>
                     </button>
-                    <button id="tabBtnClip" class="hub-tab" onclick="switchHubTab('clip')" role="tab">
+                    <button id="tabBtnClip" class="hub-tab" data-action="switchTab" data-tab="clip" role="tab">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
                         <span>Chat</span>
                         <span id="hostChatUnreadBadge" class="tab-badge tab-badge-alert" style="display:none;">0</span>
                     </button>
-                    <button id="tabBtnPeers" class="hub-tab" onclick="switchHubTab('peers')" role="tab">
+                    <button id="tabBtnPeers" class="hub-tab" data-action="switchTab" data-tab="peers" role="tab">
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
                         <span>Devices</span>
                         <span id="peerCount" class="tab-badge">0</span>
@@ -281,14 +285,14 @@
                     <div class="chat-toolbar">
                         <span id="chatMessageCount" class="count-badge" title="Messages kept (max 30)">0/30</span>
                         <label class="switch-label" title="Copy incoming messages to this PC's clipboard automatically">
-                            <input type="checkbox" id="toggleHostAutoClipboard" onchange="toggleHostAutoClipboardSync(this.checked)">
+                            <input type="checkbox" id="toggleHostAutoClipboard" data-change="toggleAutoCopy">
                             <span>Auto-copy to PC</span>
                         </label>
                         <div class="chat-toolbar-actions">
-                            <button type="button" class="btn-icon" onclick="syncPCClipboard()" title="Send this PC's clipboard to all devices" aria-label="Push PC clipboard">
+                            <button type="button" class="btn-icon" data-action="syncPcClipboard" title="Send this PC's clipboard to all devices" aria-label="Push PC clipboard">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/><polyline points="9 14 12 11 15 14"/><line x1="12" y1="11" x2="12" y2="18"/></svg>
                             </button>
-                            <button type="button" class="btn-icon btn-icon-danger" onclick="clearChatStream()" title="Clear all messages" aria-label="Clear chat">
+                            <button type="button" class="btn-icon btn-icon-danger" data-action="clearChat" title="Clear all messages" aria-label="Clear chat">
                                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
                             </button>
                         </div>
@@ -298,13 +302,13 @@
                         <div class="hub-empty">No messages yet</div>
                     </div>
 
-                    <form class="chat-composer" onsubmit="event.preventDefault(); sendClipboard();" autocomplete="off">
-                        <input type="file" id="chatFileInput" hidden onchange="if(this.files[0]) uploadChatAttachment(this.files[0])">
-                        <button type="button" class="btn-icon" onclick="document.getElementById('chatFileInput').click()" title="Attach a file or screenshot" aria-label="Attach file">
+                    <form class="chat-composer" data-submit="sendChat" autocomplete="off">
+                        <input type="file" id="chatFileInput" hidden data-change="sendChatAttachment">
+                        <button type="button" class="btn-icon" data-action="pickFiles" data-target="chatFileInput" title="Attach a file or screenshot" aria-label="Attach file">
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                         </button>
                         <input type="text" id="clipboardInput" class="chat-input" placeholder="Message, link, or paste an image" aria-label="Chat message" enterkeyhint="send" autocomplete="off">
-                        <button type="submit" class="btn-primary btn-send" title="Send" aria-label="Send message" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()">
+                        <button type="submit" class="btn-primary btn-send" title="Send" aria-label="Send message" data-keep-focus>
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
                         </button>
                     </form>
@@ -314,7 +318,7 @@
                 <div id="hubPeersPane" class="hub-tab-pane">
                     <div class="peers-toolbar">
                         <span class="peers-toolbar-title">Connected devices</span>
-                        <button type="button" class="privacy-toggle-btn" id="btnTogglePeersPrivacy" onclick="togglePeersIpMask()" title="Hide or show IP addresses for all devices">
+                        <button type="button" class="privacy-toggle-btn" id="btnTogglePeersPrivacy" data-action="togglePeersIp" title="Hide or show IP addresses for all devices">
                             <span id="peersPrivacyIcon"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg></span>
                             <span id="peersPrivacyLabel">IPs Hidden</span>
                         </button>
@@ -335,7 +339,7 @@
             <span id="queueOverallStatus">Uploading Files...</span>
             <div style="display:flex; align-items:center; gap:8px;">
                 <span id="queueSpeed" class="floating-queue-speed">0 KB/s</span>
-                <button type="button" class="floating-queue-toggle" onclick="toggleUploadQueue(event)" aria-expanded="true" aria-controls="queueItemsList" title="Minimize" aria-label="Minimize upload queue"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>
+                <button type="button" class="floating-queue-toggle" data-action="toggleUploadQueue" aria-expanded="true" aria-controls="queueItemsList" title="Minimize" aria-label="Minimize upload queue"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>
             </div>
         </div>
         <div class="floating-queue-progress" aria-hidden="true"><div id="queueOverallBar"></div></div>
@@ -343,15 +347,15 @@
     </div>
 
     <!-- In-App Lightbox Media Preview Modal -->
-    <div id="previewModal" class="modal-backdrop" onclick="if(event.target===this) closePreview()">
+    <div id="previewModal" class="modal-backdrop" data-backdrop="closePreview">
         <div class="modal-box">
             <div class="modal-header">
                 <span id="previewModalTitle" class="modal-title-text">File Preview</span>
-                <button class="icon-btn" onclick="closePreview()" style="width:34px; height:34px;" title="Close"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+                <button class="icon-btn" data-action="closePreview" style="width:34px; height:34px;" title="Close"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
             </div>
             <div id="previewModalBody" class="modal-content-area"></div>
             <div class="modal-footer">
-                <button class="btn-secondary" onclick="closePreview()">Close</button>
+                <button class="btn-secondary" data-action="closePreview">Close</button>
                 <a id="previewDownloadBtn" href="#" class="btn-primary" style="padding:10px 24px; font-size:13px;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Download File</a>
             </div>
         </div>
@@ -372,11 +376,11 @@
                 Auto-expires in 60s
             </div>
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
-                <button type="button" class="btn-secondary" onclick="respondHostJoinRequest('decline')" style="padding:10px 0; border-radius:12px; font-weight:700; border-color:rgba(239,68,68,0.4); color:#ef4444; font-size:13px; display:inline-flex; align-items:center; justify-content:center; gap:6px;">
+                <button type="button" class="btn-secondary" data-action="answerJoin" data-answer="decline" style="padding:10px 0; border-radius:12px; font-weight:700; border-color:rgba(239,68,68,0.4); color:#ef4444; font-size:13px; display:inline-flex; align-items:center; justify-content:center; gap:6px;">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                     <span>Decline</span>
                 </button>
-                <button type="button" class="btn-primary" onclick="respondHostJoinRequest('accept')" style="padding:10px 0; border-radius:12px; font-weight:700; font-size:13px; display:inline-flex; align-items:center; justify-content:center; gap:6px;">
+                <button type="button" class="btn-primary" data-action="answerJoin" data-answer="accept" style="padding:10px 0; border-radius:12px; font-weight:700; font-size:13px; display:inline-flex; align-items:center; justify-content:center; gap:6px;">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
                     <span>Accept &amp; Connect</span>
                 </button>
@@ -385,37 +389,6 @@
     </div>
 
     <!-- Scripts -->
-    <script src="scripts.js"></script>
-    <script src="host_scripts.js"></script>
-    <script src="feedback.js"></script>
-    <script>
-        function switchHubTab(tab) {
-            const btnLog = document.getElementById('tabBtnLog');
-            const btnClip = document.getElementById('tabBtnClip');
-            const btnPeers = document.getElementById('tabBtnPeers');
-            const paneLog = document.getElementById('hubLogPane');
-            const paneClip = document.getElementById('hubClipPane');
-            const panePeers = document.getElementById('hubPeersPane');
-
-            btnLog.classList.toggle('active', tab === 'log');
-            btnClip.classList.toggle('active', tab === 'clip');
-            if (btnPeers) btnPeers.classList.toggle('active', tab === 'peers');
-
-            paneLog.classList.toggle('active', tab === 'log');
-            paneClip.classList.toggle('active', tab === 'clip');
-            if (panePeers) panePeers.classList.toggle('active', tab === 'peers');
-
-            if (tab === 'clip') {
-                window.isChatModalOpen = true;
-                if (typeof clearChatUnread === 'function') clearChatUnread();
-                loadClipboard();
-                const input = document.getElementById('clipboardInput');
-                if (input) setTimeout(() => input.focus(), 100);
-            } else {
-                window.isChatModalOpen = false;
-                if (tab === 'peers' && typeof fetchPeers === 'function') fetchPeers();
-            }
-        }
-    </script>
+    <script type="module" src="host_scripts.js"></script>   <!-- imports scripts.js -->
 </body>
 </html>

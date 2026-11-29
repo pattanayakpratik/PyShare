@@ -2,22 +2,24 @@
    PyShare - Universal Client & App Logic
    ========================================================================== */
 
+import { escapeHtml } from './js/core/html.js';
+import { formatSize, formatEta } from './js/core/format.js';
+import { getSmartIcon, toastIcon as getToastSvg } from './js/core/icons.js';
+import { showToast } from './js/core/toast.js';
+import { applySavedTheme } from './js/core/theme.js';
+import { registerActions } from './js/core/actions.js';
+import { showPyShareConfirm, showPySharePrompt, showPyShareAlert, closeNavMenu, setHostNameDisplays } from './js/core/shell.js';
+
 let pcFiles = [];
 let mobileFiles = [];
-let lastClipboardTs = 0;
+export let lastClipboardTs = 0;   // read by host_scripts.js
 window.globalSSE = null;
 // Declared up here (not next to initClientDevice) because init() below runs immediately and
 // reads it: a `let` declared later in the file is in its temporal dead zone at that point.
 let currentClientNickname = localStorage.getItem('pyshare_device_name') || 'My Device';
 
 (function init() {
-    const urlTheme = new URLSearchParams(window.location.search).get('theme');
-    const savedTheme = urlTheme || localStorage.getItem('pyshare_theme') || document.documentElement.getAttribute('data-theme') || 'dark';
-    document.documentElement.setAttribute('data-theme', savedTheme);
-    if (urlTheme) {
-        try { localStorage.setItem('pyshare_theme', urlTheme); } catch(e) {}
-    }
-    
+    applySavedTheme();
     loadFiles();
     loadClipboard();
     setupDragDrop();
@@ -121,140 +123,11 @@ function initSSE() {
     } catch (e) {}
 }
 
-// Theme Switcher
-function toggleTheme() {
-    const current = document.documentElement.getAttribute('data-theme');
-    const target = current === 'dark' ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', target);
-    localStorage.setItem('pyshare_theme', target);
-}
 
 // Toast Notifications with Deduplication & Max Limit
-let recentToastHistory = new Map();
 
-function getToastSvg(icon) {
-    if (!icon) return '';
-    if (typeof icon === 'string' && icon.trim().startsWith('<svg')) {
-        return icon;
-    }
-    const key = String(icon).trim().toLowerCase();
-    switch (key) {
-        case 'success':
-        case 'check':
-        case '\u2705':
-        case '\u2713':
-        case '\uD83C\uDF89':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><polyline points="20 6 9 17 4 12"/></svg>';
-        case 'error':
-        case 'danger':
-        case 'cross':
-        case '\u274C':
-        case '\u26D4':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
-        case 'warning':
-        case 'alert':
-        case '\u26A0\uFE0F':
-        case '\u26A0':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
-        case 'copy':
-        case 'clipboard':
-        case '\uD83D\uDCCB':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
-        case 'chat':
-        case 'message':
-        case '\uD83D\uDCAC':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>';
-        case 'trash':
-        case 'delete':
-        case '\uD83D\uDDD1\uFE0F':
-        case '\uD83D\uDDD1':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
-        case 'bell':
-        case 'knock':
-        case '\uD83D\uDD14':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>';
-        case 'edit':
-        case 'rename':
-        case '\u270F\uFE0F':
-        case '\u270F':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>';
-        case 'lock':
-        case 'revoked':
-        case '\uD83D\uDD12':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
-        case 'globe':
-        case 'internet':
-        case '\uD83C\uDF10':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>';
-        case 'home':
-        case 'local':
-        case '\uD83C\uDFE0':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>';
-        case 'save':
-        case 'download':
-        case '\uD83D\uDCBE':
-        case '\uD83D\uDCE5':
-        case '\uD83D\uDE80':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
-        case 'key':
-        case 'pin':
-        case '\uD83D\uDD11':
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><path d="M21 2l-2 2m-1.5 1.5L14 9l-3-3-9 9v4h4l9-9 3.5 3.5 2-2"/></svg>';
-        default:
-            return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent-cyan)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>';
-    }
-}
 
-function showToast(message, icon = 'info') {
-    if (!message) return;
-    const now = Date.now();
-    const lastSeen = recentToastHistory.get(message);
-    if (lastSeen && (now - lastSeen) < 2500) {
-        return; // Suppress duplicate notifications within 2.5s
-    }
-    recentToastHistory.set(message, now);
-    if (recentToastHistory.size > 25) {
-        recentToastHistory.forEach((ts, msg) => {
-            if (now - ts > 10000) recentToastHistory.delete(msg);
-        });
-    }
 
-    let container = document.getElementById('toastContainer');
-    if (!container) {
-        container = document.createElement('div');
-        container.id = 'toastContainer';
-        container.className = 'toast-container';
-        document.body.appendChild(container);
-    }
-
-    // Limit maximum visible toast pills to 3
-    while (container.children.length >= 3) {
-        container.removeChild(container.firstChild);
-    }
-
-    const toast = document.createElement('div');
-    toast.className = 'toast-pill';
-    const svgIcon = getToastSvg(icon);
-    toast.innerHTML = `<span style="display:inline-flex; align-items:center;">${svgIcon}</span> <span>${escapeHtml(message)}</span>`;
-    container.appendChild(toast);
-    setTimeout(() => {
-        toast.style.opacity = '0';
-        toast.style.transform = 'translateY(8px)';
-        toast.style.transition = 'all 0.3s ease';
-        setTimeout(() => {
-            if (toast.parentNode === container) {
-                container.removeChild(toast);
-            }
-        }, 300);
-    }, 2600);
-}
-
-function escapeHtml(str) {
-    if (!str) return '';
-    return str.replace(/[&<>"']/g, (m) => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-    }[m]));
-}
 
 // Copy text from a click/tap. navigator.clipboard only exists on secure origins (https or
 // localhost); phones open PyShare at http://192.168.x.x, where it is undefined, so fall back to
@@ -288,35 +161,8 @@ function legacyCopyText(text) {
 }
 window.copyToClipboard = copyToClipboard;
 
-// Embed any value as a JavaScript string argument inside an inline on*="..." attribute.
-// escapeHtml() alone is NOT enough there: the browser decodes &#39; back to ' before the
-// handler runs, so a crafted filename/nickname/message could break out and execute code.
-// JSON.stringify produces a valid JS string literal; escapeHtml then protects the attribute.
-// Usage: onclick="fn(${jsArg(value)})"  (no surrounding quotes)
-function jsArg(value) {
-    return escapeHtml(JSON.stringify(value == null ? '' : String(value)));
-}
 
-function formatSize(bytes) {
-    if (!bytes || bytes === 0) return '0 B';
-    const k = 1024;
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + units[i];
-}
 
-function formatEta(seconds) {
-    if (!seconds || seconds <= 0 || !isFinite(seconds)) return '00:00';
-    if (seconds >= 3600) {
-        const h = Math.floor(seconds / 3600);
-        const m = Math.floor((seconds % 3600) / 60);
-        const s = Math.floor(seconds % 60);
-        return `${h}:${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
-    }
-    const m = Math.floor(seconds / 60);
-    const s = Math.floor(seconds % 60);
-    return `${m < 10 ? '0' : ''}${m}:${s < 10 ? '0' : ''}${s}`;
-}
 
 async function extractFilesFromDataTransfer(dataTransfer) {
     if (!dataTransfer) return [];
@@ -385,24 +231,6 @@ async function extractFilesFromDataTransfer(dataTransfer) {
     return files.length > 0 ? files : Array.from(dataTransfer.files || []);
 }
 
-function getSmartIcon(category, ext) {
-    switch (category) {
-        case 'image':
-            return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>';
-        case 'video':
-            return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>';
-        case 'audio':
-            return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
-        case 'document':
-            return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>';
-        case 'archive':
-            return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>';
-        case 'code':
-            return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>';
-        default:
-            return '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg>';
-    }
-}
 
 // --- MULTI-FILE UPLOAD QUEUE WITH LIVE SPEED, ETA & CANCELLATION ---
 class UploadQueueManager {
@@ -460,7 +288,7 @@ class UploadQueueManager {
                 <span style="font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:65%;" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
                 <div style="display:flex; align-items:center; gap:6px;">
                     <span id="${item.id}_status" style="color:var(--text-sub); font-family:monospace; font-size:10px;">${formatSize(item.file.size)}</span>
-                    <button id="${item.id}_cancel" class="icon-btn" onclick="uploadManager.cancelItem(${jsArg(item.id)})" style="width:18px; height:18px; padding:0; border:none; background:transparent; color:var(--text-muted); cursor:pointer; display:inline-flex; align-items:center; justify-content:center;" title="Cancel Upload" aria-label="Cancel">
+                    <button id="${item.id}_cancel" class="icon-btn" data-action="cancelUpload" data-upload-id="${escapeHtml(item.id)}" style="width:18px; height:18px; padding:0; border:none; background:transparent; color:var(--text-muted); cursor:pointer; display:inline-flex; align-items:center; justify-content:center;" title="Cancel Upload" aria-label="Cancel">
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
                     </button>
                 </div>
@@ -809,7 +637,7 @@ function renderFileList(files, elementId, emptyMsg, folderType) {
         const icon = getSmartIcon(f.category, f.ext);
         const size = formatSize(f.size);
         const encName = encodeURIComponent(f.name);
-        const previewCall = `openPreview(${jsArg(f.name)}, ${jsArg(f.category)}, ${Number(f.size) || 0})`;
+        const previewAttrs = `data-action="openPreview" data-name="${escapeHtml(f.name)}" data-category="${escapeHtml(f.category)}" data-size="${Number(f.size) || 0}"`;
 
         const age = formatRelativeTime(f.mtime);
         const catClass = /^[a-z]+$/.test(f.category || '') ? `cat-${f.category}` : '';
@@ -818,13 +646,13 @@ function renderFileList(files, elementId, emptyMsg, folderType) {
         <li class="file-row">
             <div class="file-icon ${catClass}">${icon}</div>
             <div class="file-details">
-                <a href="javascript:void(0)" onclick="${previewCall}" class="file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</a>
+                <a href="#" ${previewAttrs} class="file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</a>
                 <div class="file-size">${size}${age ? `<span class="file-meta-sep">&bull;</span>${escapeHtml(age)}` : ''}</div>
             </div>
             <div class="file-actions">
-                <button class="action-circle-btn" onclick="${previewCall}" title="Preview"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>
+                <button class="action-circle-btn" ${previewAttrs} title="Preview"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>
                 <a href="/download/${encName}" class="action-circle-btn" title="Download"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></a>
-                ${isHost ? `<button class="action-circle-btn btn-del" onclick="deleteFile(${jsArg(f.name)}, ${jsArg(folderType)})" title="Delete"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>` : ''}
+                ${isHost ? `<button class="action-circle-btn btn-del" data-action="deleteFile" data-name="${escapeHtml(f.name)}" data-folder="${escapeHtml(folderType)}" title="Delete"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>` : ''}
             </div>
         </li>`;
     }).join('');
@@ -864,9 +692,9 @@ async function openPreview(filename, category, size) {
                         <span style="background:var(--accent-blue-subtle, rgba(0,102,255,0.1)); color:var(--accent-blue, #0066ff); padding:2px 8px; border-radius:6px; font-weight:600; font-size:11px;">HTTP 206 Seekable Stream</span>
                     </div>
                     <div style="display:flex; align-items:center; gap:6px;">
-                        <button type="button" class="btn-secondary" style="padding:4px 8px; font-size:12px;" onclick="adjustMediaSeek(-10)" title="Rewind 10s">-10s</button>
-                        <button type="button" class="btn-secondary" style="padding:4px 8px; font-size:12px;" onclick="adjustMediaSeek(10)" title="Forward 10s">+10s</button>
-                        <select onchange="setMediaPlaybackRate(this.value)" class="search-input-box" style="padding:2px 6px; font-size:12px; width:auto; height:28px;">
+                        <button type="button" class="btn-secondary" style="padding:4px 8px; font-size:12px;" data-action="seekMedia" data-seconds="-10" title="Rewind 10s">-10s</button>
+                        <button type="button" class="btn-secondary" style="padding:4px 8px; font-size:12px;" data-action="seekMedia" data-seconds="10" title="Forward 10s">+10s</button>
+                        <select data-change="setPlaybackRate" class="search-input-box" style="padding:2px 6px; font-size:12px; width:auto; height:28px;">
                             <option value="0.75">0.75x</option>
                             <option value="1.0" selected>1.0x</option>
                             <option value="1.25">1.25x</option>
@@ -889,9 +717,9 @@ async function openPreview(filename, category, size) {
                 <div style="display:flex; align-items:center; justify-content:space-between; width:100%; flex-wrap:wrap; gap:8px; font-size:12px; color:var(--text-sub);">
                     <span style="background:var(--accent-blue-subtle, rgba(0,102,255,0.1)); color:var(--accent-blue, #0066ff); padding:2px 8px; border-radius:6px; font-weight:600; font-size:11px;">HTTP 206 Audio Stream</span>
                     <div style="display:flex; align-items:center; gap:6px;">
-                        <button type="button" class="btn-secondary" style="padding:4px 8px; font-size:12px;" onclick="adjustMediaSeek(-10)" title="Rewind 10s">-10s</button>
-                        <button type="button" class="btn-secondary" style="padding:4px 8px; font-size:12px;" onclick="adjustMediaSeek(10)" title="Forward 10s">+10s</button>
-                        <select onchange="setMediaPlaybackRate(this.value)" class="search-input-box" style="padding:2px 6px; font-size:12px; width:auto; height:28px;">
+                        <button type="button" class="btn-secondary" style="padding:4px 8px; font-size:12px;" data-action="seekMedia" data-seconds="-10" title="Rewind 10s">-10s</button>
+                        <button type="button" class="btn-secondary" style="padding:4px 8px; font-size:12px;" data-action="seekMedia" data-seconds="10" title="Forward 10s">+10s</button>
+                        <select data-change="setPlaybackRate" class="search-input-box" style="padding:2px 6px; font-size:12px; width:auto; height:28px;">
                             <option value="0.75">0.75x</option>
                             <option value="1.0" selected>1.0x</option>
                             <option value="1.25">1.25x</option>
@@ -916,7 +744,7 @@ async function openPreview(filename, category, size) {
             body.innerHTML = `
                 <div style="width:100%; display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
                     <span class="preview-note" style="margin:0; flex:1; min-width:0;">${truncated ? `Showing the first ${formatSize(bytes.length)} of ${formatSize(size)}` : ''}</span>
-                    <button class="btn-secondary" style="white-space:nowrap; flex-shrink:0;" onclick="copyPreviewText()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy Text</button>
+                    <button class="btn-secondary" style="white-space:nowrap; flex-shrink:0;" data-action="copyPreviewText"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy Text</button>
                 </div>
                 <pre id="previewTextContent"><code>${escapeHtml(text)}</code></pre>`;
         } catch (e) {
@@ -1163,7 +991,7 @@ function renderClipboardChat(messages) {
                 let attachmentHtml = '';
                 if (msg.attachment) {
                     if (msg.attachment.is_image) {
-                        attachmentHtml = `<div class="chat-attachment-img-box"><img src="${escapeHtml(msg.attachment.preview_url || msg.attachment.url)}" alt="${escapeHtml(msg.attachment.name)}" onclick="window.open(${jsArg(msg.attachment.url)}, '_blank')"></div>`;
+                        attachmentHtml = `<div class="chat-attachment-img-box"><img src="${escapeHtml(msg.attachment.preview_url || msg.attachment.url)}" alt="${escapeHtml(msg.attachment.name)}" data-action="openAttachment" data-url="${escapeHtml(msg.attachment.url)}"></div>`;
                     } else {
                         attachmentHtml = `<a href="${escapeHtml(msg.attachment.url)}" download="${escapeHtml(msg.attachment.name)}" class="chat-file-card">`
                             + `<span style="color:var(--accent-cyan); display:inline-flex;">${getToastSvg('save')}</span>`
@@ -1175,7 +1003,7 @@ function renderClipboardChat(messages) {
                 // Keep bubble markup free of template whitespace: .chat-text uses white-space: pre-wrap
                 const bubble = `<div class="chat-bubble">${msg.text ? `<div class="chat-text">${formatChatText(msg.text)}</div>` : ''}${attachmentHtml}</div>`;
                 const copyBtn = msg.text
-                    ? `<button type="button" class="chat-copy-btn" onclick="copyChatMessage(this, ${jsArg(msg.text)})" title="Copy text" aria-label="Copy message">${CHAT_COPY_SVG}</button>`
+                    ? `<button type="button" class="chat-copy-btn" data-action="copyChatMessage" data-text="${escapeHtml(msg.text)}" title="Copy text" aria-label="Copy message">${CHAT_COPY_SVG}</button>`
                     : '';
 
                 html += `
@@ -1223,7 +1051,7 @@ function renderClipboard(text) {
     if (text && text.trim().length > 0) {
         display.innerHTML = `
             <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:80%; font-size:12px;">${escapeHtml(text)}</span>
-            <button class="btn-secondary" onclick="copySharedClipboard()" style="padding:4px 10px; font-size:11px;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy</button>
+            <button class="btn-secondary" data-action="copySharedClipboard" style="padding:4px 10px; font-size:11px;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy</button>
         `;
         display.dataset.raw = text;
     } else {
@@ -1406,3 +1234,49 @@ async function promptRenameDevice() {
     }
 }
 window.promptRenameDevice = promptRenameDevice;
+
+// Phone page: open/close the Quick Chat sheet (was an inline <script> in client.html)
+function toggleClipboardModal() {
+    const modal = document.getElementById('clipboardModal');
+    if (!modal) return;
+    modal.classList.toggle('open');
+    window.isChatModalOpen = modal.classList.contains('open');
+    if (window.isChatModalOpen) {
+        clearChatUnread();
+        loadClipboard();
+        const input = document.getElementById('clipboardInput');
+        if (input) setTimeout(() => input.focus(), 100);
+    }
+}
+
+// --- PAGE ACTIONS (shared by the phone page and the host page; host-only ones are in host_scripts.js) ---
+const closeMenu = () => closeNavMenu();
+registerActions({
+    // Page-specific menu items (shared navbar/menu actions are registered by js/core/shell.js)
+    renameDevice: () => { promptRenameDevice(); closeMenu(); },
+
+    // Files
+    pickFiles: (el) => document.getElementById(el.dataset.target).click(),
+    sendToHost: (el) => handleFiles(el.files),
+    refreshFiles: () => loadFiles(),
+    filterShared: () => renderPCFiles(),
+    filterReceived: () => renderMobileFiles(),
+    openPreview: (el, e) => { e.preventDefault(); openPreview(el.dataset.name, el.dataset.category, Number(el.dataset.size) || 0); },
+    deleteFile: (el) => deleteFile(el.dataset.name, el.dataset.folder),
+    cancelUpload: (el) => uploadManager.cancelItem(el.dataset.uploadId),
+    closePreview: () => closePreview(),
+    seekMedia: (el) => adjustMediaSeek(Number(el.dataset.seconds) || 0),
+    setPlaybackRate: (el) => setMediaPlaybackRate(el.value),
+    copyPreviewText: () => copyPreviewText(),
+
+    // Quick Chat
+    toggleChat: () => { toggleClipboardModal(); closeMenu(); },
+    sendChat: () => sendClipboard(),
+    sendChatAttachment: (el) => { if (el.files[0]) uploadChatAttachment(el.files[0]); el.value = ''; },
+    copyChatMessage: (el) => copyChatMessage(el, el.dataset.text),
+    copySharedClipboard: () => copySharedClipboard(),
+    openAttachment: (el) => window.open(el.dataset.url, '_blank', 'noopener'),
+});
+
+// Used by host_scripts.js
+export { copyToClipboard, loadClipboard, uploadManager, clearChatUnread, disconnectServer };
