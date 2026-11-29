@@ -38,6 +38,3 @@ export function showToast(message, icon = 'info') {
         setTimeout(() => toast.remove(), 300);
     }, VISIBLE_MS);
 }
-
-// Plain (non-module) scripts such as feedback.js call the global showToast
-window.showToast = showToast;

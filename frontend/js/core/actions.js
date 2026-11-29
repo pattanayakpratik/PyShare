@@ -3,6 +3,7 @@
 //
 //   data-action="name"   click            -> handler(element, event)
 //   data-change="name"   change (inputs)  -> handler(element, event)
+//   data-input="name"    input (as you type, e.g. a search box) -> handler(element, event)
 //   data-submit="name"   form submit      -> handler(element, event); the page doesn't reload
 //   data-backdrop="name" click on the element itself (not its children), e.g. close a modal
 //   data-keep-focus      tapping it doesn't take focus away (keeps the phone keyboard open)
@@ -32,6 +33,11 @@ document.addEventListener('click', (event) => {
 document.addEventListener('change', (event) => {
     const element = event.target instanceof Element ? event.target.closest('[data-change]') : null;
     if (element) run(element.dataset.change, element, event);
+});
+
+document.addEventListener('input', (event) => {
+    const element = event.target instanceof Element ? event.target.closest('[data-input]') : null;
+    if (element) run(element.dataset.input, element, event);
 });
 
 document.addEventListener('submit', (event) => {
