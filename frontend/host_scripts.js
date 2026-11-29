@@ -2,6 +2,13 @@
    PyShare Host Scripts - Real-time Hub, PIN Sync & Activity Monitor
    ========================================================================== */
 
+import { escapeHtml } from './js/core/html.js';
+import { formatSize, formatEta } from './js/core/format.js';
+import { showToast } from './js/core/toast.js';
+import { registerActions } from './js/core/actions.js';
+import { showPyShareConfirm, showPySharePrompt, closeNavMenu, setHostNameDisplays } from './js/core/shell.js';
+import { copyToClipboard, lastClipboardTs, loadClipboard, uploadManager, clearChatUnread, disconnectServer } from './scripts.js';
+
 window.isHostSession = true;
 
 // Set Host Address in Status Pill
@@ -114,7 +121,11 @@ window.toggleHostAutoClipboardSync = toggleHostAutoClipboardSync;
     cb.checked = true;  // server default
     try {
         const res = await fetch('/api/settings');
-        if (res.ok) cb.checked = !!(await res.json()).auto_clipboard;
+        if (res.ok) {
+            const settings = await res.json();
+            cb.checked = !!settings.auto_clipboard;
+            if (typeof setHostNameDisplays === 'function') setHostNameDisplays(settings.host_name);
+        }
     } catch (e) {}
     try { localStorage.removeItem('pyshare_host_auto_clipboard'); } catch (e) {}  // old browser-side flag
 })();
@@ -666,13 +677,12 @@ function renderPeers(peers) {
         const pDevice = escapeHtml(p.device);
         const pBrowser = escapeHtml(p.browser);
 
-        // Inline handlers get jsArg() values: nicknames come from client devices and must not
-        // be able to break out of the JS string (escapeHtml's &#39; is decoded before JS runs).
-        const idArg = jsArg(p.id);
+        // Values come from client devices: they go into data-* attributes (escaped), never into JavaScript
+        const peerAttr = `data-peer-id="${pId}"`;
         const isIpVisible = !peersIpMasked || revealedPeerIps.has(p.id);
         const ipBadgeHtml = isIpVisible
-            ? `<span class="peer-ip-badge" onclick="togglePeerIp(${idArg})" title="Click to hide IP">${pIp}</span>`
-            : `<span class="peer-ip-badge private" onclick="togglePeerIp(${idArg})" title="Click to reveal IP"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle; margin-right:4px;"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>IP Hidden</span>`;
+            ? `<span class="peer-ip-badge" data-action="togglePeerIp" ${peerAttr} title="Click to hide IP">${pIp}</span>`
+            : `<span class="peer-ip-badge private" data-action="togglePeerIp" ${peerAttr} title="Click to reveal IP"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle; margin-right:4px;"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>IP Hidden</span>`;
 
         return `
             <div class="peer-card" id="peer-${pId}">
@@ -684,7 +694,7 @@ function renderPeers(peers) {
                     <div class="peer-details">
                         <div class="peer-title">
                             <span class="peer-nickname" title="${pNickname}">${pNickname}</span>
-                            <button type="button" class="peer-rename-btn" onclick="renamePeer(${idArg}, ${jsArg(p.nickname || p.device || 'Device')})" title="Rename this device" aria-label="Rename device">
+                            <button type="button" class="peer-rename-btn" data-action="renamePeer" ${peerAttr} data-name="${pNickname}" title="Rename this device" aria-label="Rename device">
                                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
                             </button>
                         </div>
@@ -695,7 +705,7 @@ function renderPeers(peers) {
                         </div>
                     </div>
                 </div>
-                <button class="btn-icon btn-icon-danger btn-peer-revoke" onclick="disconnectPeer(${idArg}, ${jsArg(p.ip)})" title="Revoke access (disconnect this device)" aria-label="Revoke device access">
+                <button class="btn-icon btn-icon-danger btn-peer-revoke" data-action="revokePeer" ${peerAttr} data-ip="${pIp}" title="Revoke access (disconnect this device)" aria-label="Revoke device access">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"></line></svg>
                 </button>
             </div>
@@ -898,3 +908,57 @@ setInterval(async () => {
     } catch (e) {}
 }, 15000);
 
+// Live Hub tabs: Activity / Chat / Devices (was an inline <script> in host.html)
+function switchHubTab(tab) {
+    for (const [name, btnId, paneId] of [['log', 'tabBtnLog', 'hubLogPane'], ['clip', 'tabBtnClip', 'hubClipPane'], ['peers', 'tabBtnPeers', 'hubPeersPane']]) {
+        const btn = document.getElementById(btnId);
+        const pane = document.getElementById(paneId);
+        if (btn) btn.classList.toggle('active', tab === name);
+        if (pane) pane.classList.toggle('active', tab === name);
+    }
+    window.isChatModalOpen = tab === 'clip';
+    if (tab === 'clip') {
+        clearChatUnread();
+        loadClipboard();
+        const input = document.getElementById('clipboardInput');
+        if (input) setTimeout(() => input.focus(), 100);
+    } else if (tab === 'peers') {
+        fetchPeers();
+    }
+}
+
+// QR image: retry a few times if it fails (e.g. the server was still starting). The image can fail before
+// this module runs, so also check its state now.
+(function retryQrOnError() {
+    const img = document.querySelector('.qr-code-img');
+    if (!img) return;
+    let retries = 0;
+    const retry = () => {
+        if (++retries > 5) return;
+        setTimeout(() => { img.src = '/api/qr?t=' + Date.now(); }, 1000);
+    };
+    img.addEventListener('error', retry);
+    if (img.complete && img.naturalWidth === 0) retry();
+})();
+
+// --- HOST PAGE ACTIONS (shared ones are registered in scripts.js) ---
+const closeMenu = () => closeNavMenu();
+registerActions({
+    shutdownServer: () => { disconnectServer(); closeMenu(); },
+    toggleHostIp: (el, e) => toggleHostIpVisibility(e),
+    copyHostIp: () => copyHostIp(),
+    toggleTunnel: () => toggleTunnel(),
+    copyTunnelUrl: () => copyTunnelUrl(),
+    togglePinMode: () => togglePinMode(),
+    addToShared: (el) => handleFilesHost(el.files),
+    openFolder: (el) => fetch(`/api/open?folder=${encodeURIComponent(el.dataset.folder)}`),
+    switchTab: (el) => switchHubTab(el.dataset.tab),
+    toggleAutoCopy: (el) => toggleHostAutoClipboardSync(el.checked),
+    syncPcClipboard: () => syncPCClipboard(),
+    clearChat: () => clearChatStream(),
+    togglePeersIp: () => togglePeersIpMask(),
+    togglePeerIp: (el) => togglePeerIp(el.dataset.peerId),
+    renamePeer: (el) => renamePeer(el.dataset.peerId, el.dataset.name),
+    revokePeer: (el) => disconnectPeer(el.dataset.peerId, el.dataset.ip),
+    answerJoin: (el) => respondHostJoinRequest(el.dataset.answer),
+});

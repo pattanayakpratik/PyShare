@@ -139,7 +139,8 @@ def get_default_directories():
         "minimize_to_tray": True,
         "pin_mode": "rotating",
         "static_pin": "1234",
-        "auto_clipboard": True
+        "auto_clipboard": True,
+        "host_name": ""
     }
 
 def load_app_config():
@@ -276,6 +277,16 @@ PREVIOUS_PIN = ""  # 30-second grace window to prevent edge-case rejections
 NEXT_CHANGE = 0    # Track timestamp when PIN rotates
 SESSIONS = {}      # Stores authenticated client session tokens (token -> created_timestamp)
 AUTO_CLIPBOARD = True  # Host setting: copy chat messages from devices to this PC's clipboard
+DEFAULT_HOST_NAME = "Host (PC)"
+HOST_NAME = DEFAULT_HOST_NAME  # Host setting: how this PC appears in chat and on connected phones
+
+
+def clean_host_name(value):
+    """A display name for this PC: no control characters, single spaces, at most 32 characters.
+    Empty means the default ("Host (PC)")."""
+    name = re.sub(r'[\x00-\x1f\x7f]', '', str(value or ''))
+    name = re.sub(r'\s+', ' ', name).strip()[:32].strip()
+    return name or DEFAULT_HOST_NAME
 SHARED_TEXT = ""   # In-memory shared clipboard / quick link
 TEXT_TIMESTAMP = 0 # Timestamp of last clipboard change
 MAX_CHAT_HISTORY = 30
@@ -306,6 +317,9 @@ events_queue = []
 upload_status = {}    # transfer id -> {"filename", "current", "total", "batch", "started"}
 upload_batches = {}   # "ip|batch id" -> {"files", "bytes"} the phone announced + {"done_files", "done_bytes"}
 UPLOAD_BATCH_GRACE = 5  # seconds a batch outlives its last file, so the next queued file continues its count
+# A phone that drops off Wi-Fi mid-upload can leave the connection open but silent. Without a limit the
+# server would wait for the rest of the file forever and the Host would show "Receiving" forever.
+UPLOAD_STALL_TIMEOUT = 60  # seconds without any data before a partial upload is discarded
 _last_upload_broadcast = 0.0
 
 # --- JOIN REQUESTS QUEUE (Host Approval / Knock-to-Enter) ---
@@ -326,7 +340,7 @@ sse_lock = threading.Lock()
 
 # Events a client device may receive. Everything else (live PIN, peer list with IPs,
 # join requests, tunnel URL, activity log, incoming-upload monitor) is host-only.
-CLIENT_SSE_EVENTS = frozenset({"files", "clipboard"})
+CLIENT_SSE_EVENTS = frozenset({"files", "clipboard", "host_info"})
 SSE_CLOSE = "__close__"  # Sentinel telling a stream handler to end the connection
 
 def add_sse_subscriber(q, is_host=False, token=None):
@@ -1328,14 +1342,130 @@ def get_connected_peers():
     return peers
 
 
+class _RequestBody:
+    """The request body as a handler sees it: reads stop at Content-Length and are counted, so whatever the
+    handler leaves unread can be drained afterwards (see FinalFileHandler.discard_unread_body)."""
+
+    def __init__(self, raw, length):
+        self.raw = raw
+        self.remaining = length
+
+    def _take(self, read, size):
+        if self.remaining <= 0:
+            return b''
+        if size is None or size < 0 or size > self.remaining:
+            size = self.remaining
+        data = read(size)
+        self.remaining -= len(data)
+        return data
+
+    def read(self, size=-1):
+        return self._take(self.raw.read, size)
+
+    def read1(self, size=-1):
+        return self._take(self.raw.read1, size)
+
+    def readline(self, size=-1):
+        return self._take(self.raw.readline, size)
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
 class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    MAX_BODY_DRAIN = 1024 * 1024   # unread body bytes we swallow to keep the connection healthy
+
+    def parse_request(self):
+        ok = super().parse_request()
+        if ok:
+            try:
+                length = max(0, int(self.headers.get('Content-Length') or 0))
+            except ValueError:
+                length = 0
+            self.rfile = _RequestBody(self.rfile, length)
+        return ok
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        finally:
+            self.discard_unread_body()
+
+    def discard_unread_body(self):
+        """A response can go out before the whole body was read (a refused request, an early error). Closing
+        or reusing the connection with unread bytes makes Windows reset it, and the client then loses the
+        response (and on keep-alive the leftovers would be read as the next request). So read the rest
+        first; a body too big to swallow ends the connection instead, after the response has been sent."""
+        body = self.rfile
+        if not isinstance(body, _RequestBody):
+            return
+        self.rfile = body.raw
+        if body.remaining <= 0:
+            return
+        if body.remaining > self.MAX_BODY_DRAIN:
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_WR)   # response is out; tell the client we're done
+            except OSError:
+                pass
+        budget = min(body.remaining, self.MAX_BODY_DRAIN * 8)
+        previous_timeout = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(3)
+            read = body.raw.read1 if hasattr(body.raw, 'read1') else body.raw.read
+            while budget > 0:
+                chunk = read(min(budget, 65536))
+                if not chunk:
+                    break
+                budget -= len(chunk)
+        except OSError:
+            self.close_connection = True
+        finally:
+            try:
+                self.connection.settimeout(previous_timeout)
+            except OSError:
+                pass
+        if budget > 0:
+            self.close_connection = True
     disable_nagle_algorithm = True
     wbufsize = 0            # Unbuffered socket writes so downloads never stall at 99%
     rbufsize = 1048576      # 1MB socket read buffer for high-throughput uploads
 
     def log_message(self, format, *args):
         pass  # Suppress default console logs
+
+    def wants_html_page(self):
+        """True for a browser loading a page (typed address, link, opened file), not for API calls or scripts."""
+        if urllib.parse.urlparse(self.path or '').path.startswith('/api/'):
+            return False
+        dest = self.headers.get('Sec-Fetch-Dest') if self.headers else None
+        if dest:
+            return dest == 'document'
+        return 'text/html' in ((self.headers.get('Accept') if self.headers else '') or '')
+
+    def send_error(self, code, message=None, explain=None):
+        """Missing pages and files get PyShare's themed 404 page in the browser instead of Python's plain
+        'Error response'. API calls, fetch() and scripts keep the plain error they expect."""
+        if code == 404 and getattr(self, 'command', None) in ('GET', 'HEAD') and self.wants_html_page():
+            try:
+                with open(os.path.join(get_asset_dir(), "404.html"), "rb") as f:
+                    content = f.read()
+            except OSError:
+                return super().send_error(code, message, explain)
+            try:
+                self.send_response(404)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(content)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_security_headers()
+                self.end_headers()
+                if self.command != 'HEAD':
+                    self.wfile.write(content)
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                pass
+            return
+        return super().send_error(code, message, explain)
 
     def send_security_headers(self):
         """Append defense-in-depth HTTP security headers."""
@@ -1578,6 +1708,8 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
                         info_data["nickname"] = sess.get("nickname", sess.get("device", "Device"))
                         info_data["device"] = sess.get("device", "Device")
                         info_data["peer_id"] = sess.get("id", client_token[:8])
+            if info_data["is_host"] or "peer_id" in info_data:
+                info_data["host_name"] = HOST_NAME
             self.send_json(info_data)
             return
 
@@ -1799,7 +1931,7 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
                 clip_val = pyperclip.paste().strip()
                 if clip_val:
                     with state_lock:
-                        msg = make_chat_message(clip_val, "Host (PC)", "host", is_host=True, device_type="desktop")
+                        msg = make_chat_message(clip_val, HOST_NAME, "host", is_host=True, device_type="desktop")
                         CHAT_MESSAGES.append(msg)
                         SHARED_TEXT = clip_val
                         TEXT_TIMESTAMP = int(time.time())
@@ -1850,7 +1982,7 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
             if not self.is_host_client():
                 self.send_error(403, "Host Only")
                 return
-            self.send_json({"auto_clipboard": AUTO_CLIPBOARD})
+            self.send_json({"auto_clipboard": AUTO_CLIPBOARD, "host_name": HOST_NAME})
             return
 
         # Connected Peers Endpoint (Host Only)
@@ -2129,7 +2261,7 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
         return
 
     def do_POST(self):
-        global PIN_MODE, STATIC_PIN, CURRENT_PIN, PREVIOUS_PIN, NEXT_CHANGE, AUTO_CLIPBOARD
+        global PIN_MODE, STATIC_PIN, CURRENT_PIN, PREVIOUS_PIN, NEXT_CHANGE, AUTO_CLIPBOARD, HOST_NAME
 
         # Handle Server Shutdown via POST
         if self.path in ('/shutdown', '/api/stop', '/api/shutdown'):
@@ -2465,7 +2597,16 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
                 cfg["auto_clipboard"] = AUTO_CLIPBOARD
                 save_app_config(cfg)
                 add_event(f"Auto-copy chat to PC clipboard: {'on' if AUTO_CLIPBOARD else 'off'}")
-            self.send_json({"status": "ok", "auto_clipboard": AUTO_CLIPBOARD})
+            if "host_name" in data:
+                new_name = clean_host_name(data["host_name"])
+                if new_name != HOST_NAME:
+                    HOST_NAME = new_name
+                    cfg = load_app_config()
+                    cfg["host_name"] = "" if new_name == DEFAULT_HOST_NAME else new_name
+                    save_app_config(cfg)
+                    add_event(f"This PC is now called: {HOST_NAME}")
+                    broadcast_sse("host_info", {"host_name": HOST_NAME})
+            self.send_json({"status": "ok", "auto_clipboard": AUTO_CLIPBOARD, "host_name": HOST_NAME})
             return
 
         # Handle PIN Mode Switch (/api/pin/mode - Host Only)
@@ -2540,7 +2681,7 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
                     device_type = "device"
                 is_host = False
             elif self.is_host_client():
-                sender_name = "Host (PC)"
+                sender_name = HOST_NAME
                 sender_id = "host"
                 device_type = "desktop"
                 is_host = True
@@ -2814,6 +2955,8 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
 
             last_status_time = 0
             read_fn = self.rfile.read1 if hasattr(self.rfile, 'read1') else self.rfile.read
+            previous_timeout = self.connection.gettimeout()
+            self.connection.settimeout(UPLOAD_STALL_TIMEOUT)   # each read may wait at most this long for data
             try:
                 with open(part_path, 'wb', buffering=1048576) as f:
                     while remain > 0:
@@ -2847,7 +2990,9 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
                     except Exception:
                         pass
                 raise e
-            
+            finally:
+                self.connection.settimeout(previous_timeout)
+                        
             if transfer_id:
                 finish_upload(transfer_id, ok=True)
                 publish_upload_progress(force=True)
@@ -2861,7 +3006,7 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
                     device_type = sess.get("device", "device") if isinstance(sess, dict) else "device"
                     is_sender_host = False
                 elif self.is_host_client():
-                    sender_name = "Host (PC)"
+                    sender_name = HOST_NAME
                     sender_id = "host"
                     device_type = "desktop"
                     is_sender_host = True
@@ -2922,6 +3067,10 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
             if transfer_id:
                 finish_upload(transfer_id, ok=False)
                 publish_upload_progress(force=True)
+            if isinstance(e, TimeoutError):   # socket.timeout: the sender went silent mid-upload
+                add_event(f"Upload stopped (no data for {UPLOAD_STALL_TIMEOUT}s): {actual_fn if 'actual_fn' in locals() else 'file'}")
+                self.close_connection = True   # nobody is listening for a reply
+                return
             self.send_error(500, str(e))
 
 # --- SERVER CONTROLLER ---
@@ -2975,12 +3124,13 @@ class FastThreadingTCPServer(socketserver.ThreadingTCPServer):
 
 def apply_saved_settings(cfg):
     """Apply persisted host settings (PIN mode, fixed PIN, auto-copy) from the config dict."""
-    global PIN_MODE, STATIC_PIN, AUTO_CLIPBOARD
+    global PIN_MODE, STATIC_PIN, AUTO_CLIPBOARD, HOST_NAME
     with state_lock:
         PIN_MODE = cfg.get("pin_mode") if cfg.get("pin_mode") in ("static", "rotating") else "rotating"
         saved_pin = str(cfg.get("static_pin", "1234")).strip()
         STATIC_PIN = saved_pin if (len(saved_pin) == 4 and saved_pin.isdigit()) else "1234"
         AUTO_CLIPBOARD = bool(cfg.get("auto_clipboard", True))
+        HOST_NAME = clean_host_name(cfg.get("host_name", ""))
 
 def start_server():
     global BASE_DIR, UPLOAD_DIR, DOWNLOAD_DIR, httpd, ACTUAL_PORT, zc

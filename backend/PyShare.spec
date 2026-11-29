@@ -7,9 +7,9 @@ root_dir = os.path.abspath(os.path.join(spec_dir, ".."))
 web_dir = os.path.join(root_dir, "frontend")
 
 web_files = [
-    'index.html', 'landing.html', 'client.html', 'host.html', 'login.html', 'guide.html',
+    'index.html', 'landing.html', 'client.html', 'host.html', 'login.html', 'guide.html', '404.html',
     'styles.css', 'client_styles.css', 'host_styles.css',
-    'scripts.js', 'host_scripts.js', 'feedback.js', 'p2p.js',
+    'scripts.js', 'host_scripts.js', 'p2p.js', 'login.js', 'landing.js', 'guide.js',
     'peerjs.min.js', 'qrcode.min.js', 'manifest.json', 'sw.js',
     'app_icon.png', 'app_icon.ico'
 ]
@@ -26,6 +26,12 @@ for wf in web_files:
         datas.append((full_path, 'frontend'))
         datas.append((full_path, 'web'))
         datas.append((full_path, '.'))
+
+# Shared ES modules (frontend/js/core/*.js) imported by the page scripts: copy the whole folder
+js_dir = os.path.join(web_dir, 'js')
+if os.path.isdir(js_dir):
+    for dest in ('frontend', 'web', '.'):
+        datas.append((js_dir, os.path.join(dest, 'js')))
 
 # Collect webview data and submodules
 webview_datas = collect_data_files('webview')
