@@ -249,10 +249,105 @@
             gap: 16px;
             width: 100%;
         }
+
+        /* Joining a room: full-screen status card on the guest device (connecting, waiting, declined, ...) */
+        .join-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 9000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            background: rgba(4, 7, 15, 0.72);
+            backdrop-filter: blur(6px);
+            -webkit-backdrop-filter: blur(6px);
+            animation: joinFade 0.2s ease;
+        }
+        .join-overlay[hidden] { display: none; }
+        [data-theme="light"] .join-overlay { background: rgba(238, 242, 250, 0.78); }
+        @keyframes joinFade { from { opacity: 0; } to { opacity: 1; } }
+        .join-card {
+            width: 100%;
+            max-width: 380px;
+            padding: 28px 22px 22px;
+            text-align: center;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 10px;
+        }
+        .join-visual {
+            position: relative;
+            width: 104px;
+            height: 104px;
+            display: grid;
+            place-items: center;
+            margin-bottom: 6px;
+        }
+        .join-icon {
+            position: relative;
+            z-index: 1;
+            width: 64px;
+            height: 64px;
+            border-radius: 20px;
+            display: grid;
+            place-items: center;
+            color: #fff;
+            background: linear-gradient(135deg, #0ea5e9, #2563eb 55%, #7c3aed);
+            box-shadow: 0 10px 30px rgba(37, 99, 235, 0.4);
+        }
+        .join-ring {
+            position: absolute;
+            inset: 0;
+            border-radius: 50%;
+            border: 2px solid rgba(56, 189, 248, 0.55);
+            animation: joinPulse 1.8s ease-out infinite;
+        }
+        .join-ring.r2 { animation-delay: 0.9s; }
+        @keyframes joinPulse { from { transform: scale(0.6); opacity: 0.9; } to { transform: scale(1.35); opacity: 0; } }
+        .join-card[data-state="declined"] .join-icon,
+        .join-card[data-state="failed"] .join-icon,
+        .join-card[data-state="disconnected"] .join-icon {
+            background: linear-gradient(135deg, #fb7185, #e11d48);
+            box-shadow: 0 10px 30px rgba(225, 29, 72, 0.35);
+        }
+        .join-card[data-state="declined"] .join-ring,
+        .join-card[data-state="failed"] .join-ring,
+        .join-card[data-state="disconnected"] .join-ring { display: none; }
+        .join-title { font-size: 19px; font-weight: 800; color: var(--text-main); margin: 0; }
+        .join-text { font-size: 13px; line-height: 1.5; color: var(--text-sub); margin: 0; max-width: 300px; }
+        .join-meta { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin: 6px 0 2px; max-width: 100%; }
+        .join-chip {
+            font-size: 11px;
+            font-weight: 600;
+            color: var(--text-sub);
+            background: var(--input-bg);
+            border: 1px solid var(--border-color);
+            border-radius: 99px;
+            padding: 4px 10px;
+            max-width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .join-chip strong { color: var(--text-main); }
+        .join-actions { display: flex; gap: 10px; width: 100%; margin-top: 8px; }
+        .join-actions button { flex: 1; min-height: 44px; border-radius: 12px; font-size: 13px; }
+        .join-actions button[hidden] { display: none; }
+        @media (prefers-reduced-motion: reduce) {
+            .join-ring { animation: none; opacity: 0.5; }
+        }
+        /* Grid/flex children shrink below their content only with min-width: 0. Without it a long file name
+           widened its column and crushed the other card ("No / files / shared / yet") */
+        .p2p-files-grid > .card-panel,
+        .p2p-right-panel {
+            min-width: 0;
+        }
         @media (min-width: 900px) {
             .p2p-studio-layout {
                 display: grid !important;
-                grid-template-columns: 360px 1fr;
+                grid-template-columns: 360px minmax(0, 1fr);
                 gap: 20px;
                 align-items: stretch;
             }
@@ -263,7 +358,7 @@
             }
             .p2p-files-grid {
                 display: grid;
-                grid-template-columns: 1fr 1fr;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
                 gap: 16px;
                 flex: 1;
             }
@@ -585,6 +680,27 @@
             </div>
         </div>
 
+    </div>
+
+    <!-- Joining a room (guest device): connecting / waiting for the host / declined / not found / host left -->
+    <div id="joinOverlay" class="join-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="joinTitle" aria-describedby="joinText">
+        <div class="join-card card-panel" data-state="connecting">
+            <div class="join-visual" aria-hidden="true">
+                <span class="join-ring"></span>
+                <span class="join-ring r2"></span>
+                <div class="join-icon" id="joinIcon"></div>
+            </div>
+            <h2 class="join-title" id="joinTitle" aria-live="polite">Connecting…</h2>
+            <p class="join-text" id="joinText"></p>
+            <div class="join-meta">
+                <span class="join-chip">Room <strong id="joinPinChip">----</strong></span>
+                <span class="join-chip">This device: <strong id="joinNameChip">Device</strong></span>
+            </div>
+            <div class="join-actions">
+                <button type="button" class="btn-secondary" id="joinSecondaryBtn" data-action="joinCancel">Cancel</button>
+                <button type="button" class="btn-primary" id="joinPrimaryBtn" data-action="joinRetry" hidden>Try again</button>
+            </div>
+        </div>
     </div>
 
     <!-- Universal Shared Clipboard Modal -->

@@ -233,26 +233,130 @@ function connectToHost(pin) {
     document.getElementById('screenKeypad').style.display = 'none';
     document.getElementById('screenClient').style.display = 'flex';
     updateClientStatus('Connecting to peer...', 'yellow');
+    joinPin = pin;
+    showJoinState('connecting');
 
     const targetPeerId = 'pyshare-v4-' + pin;
-    
-    try {
-        peer = new Peer(PEER_CONFIG);
 
-        peer.on('open', () => {
-            const conn = peer.connect(targetPeerId, {
+    try {
+        const thisPeer = new Peer(PEER_CONFIG);
+        peer = thisPeer;
+
+        thisPeer.on('open', () => {
+            if (peer !== thisPeer) return;   // left or retried meanwhile
+            const conn = thisPeer.connect(targetPeerId, {
                 reliable: true
             });
+            joinConn = conn;
             setupConnectionHandlers(conn);
         });
 
-        peer.on('error', (err) => {
+        thisPeer.on('error', (err) => {
+            if (peer !== thisPeer) return;
             updateClientStatus('Connection failed. Check PIN.', 'red');
-            showToast(`Connection failed: ${err.type}`, 'error');
+            leaveRoom();
+            showJoinState('failed', joinErrorText(err));
         });
+
+        // No answer at all (e.g. the room's device is offline): don't spin forever
+        joinTimers.push(setTimeout(() => {
+            if (peer !== thisPeer || joinState !== 'connecting') return;
+            updateClientStatus('Connection failed. Check PIN.', 'red');
+            leaveRoom();
+            showJoinState('failed', `No answer from room ${pin}. Check the PIN, and that the host still has the room open.`);
+        }, 15000));
     } catch (e) {
-        showToast('WebRTC connection error', 'error');
+        showJoinState('failed', "This browser can't make direct connections. Try Chrome, Edge or Safari.");
     }
+}
+
+// --- JOINING A ROOM: full-screen status card on the guest device ---
+// The top status pill was easy to miss; this card says what is happening and what to do next.
+let joinPin = '';
+let joinConn = null;
+let joinState = '';
+let joinTimers = [];
+
+const JOIN_ICONS = {
+    link: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
+    wait: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>',
+    stop: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+    unplug: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 5l-3 3"/><path d="M5 19l3-3"/><path d="M12 6l6 6-2.5 2.5a4.24 4.24 0 0 1-6 0 4.24 4.24 0 0 1 0-6z"/><path d="M12 18l-6-6 2.5-2.5"/><line x1="2" y1="2" x2="22" y2="22"/></svg>',
+};
+
+function joinErrorText(err) {
+    const type = err && err.type;
+    if (type === 'peer-unavailable') return `There's no room with PIN ${joinPin} right now. Check the PIN, and that the host still has the room open.`;
+    if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed') return 'Could not reach the connection service. Check your internet connection and try again.';
+    if (type === 'browser-incompatible') return "This browser can't make direct connections. Try Chrome, Edge or Safari.";
+    return `Couldn't connect to room ${joinPin}. Try again in a moment.`;
+}
+
+function clearJoinTimers() {
+    joinTimers.forEach(clearTimeout);
+    joinTimers = [];
+}
+
+function showJoinState(state, detail = '') {
+    const overlay = document.getElementById('joinOverlay');
+    if (!overlay) return;
+    joinState = state;
+    const views = {
+        connecting: { icon: 'link', title: `Connecting to room ${joinPin}…`, text: 'Looking for the host device. Keep this page open.', secondary: ['Cancel', 'joinCancel'] },
+        waiting: { icon: 'wait', title: 'Waiting for the host to accept',
+            text: detail || `The host sees “${deviceDisplayName()}” and needs to tap Allow.`, secondary: ['Cancel', 'joinCancel'] },
+        declined: { icon: 'stop', title: 'The host declined', text: 'Ask them to try again, or join a different room.',
+            primary: ['Try again', 'joinRetry'], secondary: ['Enter another PIN', 'joinNewPin'] },
+        failed: { icon: 'stop', title: `Couldn't reach room ${joinPin}`, text: detail || 'Check the PIN, and that the host still has the room open.',
+            primary: ['Try again', 'joinRetry'], secondary: ['Enter another PIN', 'joinNewPin'] },
+        disconnected: { icon: 'unplug', title: 'The host disconnected', text: 'Files you already received are still on this page.',
+            primary: ['Back to start', 'joinBackToStart'], secondary: ['Stay here', 'joinStay'] },
+    };
+    const view = views[state];
+    overlay.querySelector('.join-card').dataset.state = state;
+    document.getElementById('joinIcon').innerHTML = JOIN_ICONS[view.icon];
+    document.getElementById('joinTitle').textContent = view.title;
+    document.getElementById('joinText').textContent = view.text;
+    document.getElementById('joinPinChip').textContent = joinPin || '----';
+    document.getElementById('joinNameChip').textContent = deviceDisplayName();
+    const primary = document.getElementById('joinPrimaryBtn');
+    const secondary = document.getElementById('joinSecondaryBtn');
+    primary.hidden = !view.primary;
+    if (view.primary) [primary.textContent, primary.dataset.action] = view.primary;
+    [secondary.textContent, secondary.dataset.action] = view.secondary;
+    const wasHidden = overlay.hidden;
+    overlay.hidden = false;
+    if (wasHidden || view.primary) (view.primary ? primary : secondary).focus({ preventScroll: true });
+}
+
+function hideJoinOverlay() {
+    clearJoinTimers();
+    joinState = '';
+    const overlay = document.getElementById('joinOverlay');
+    if (overlay) overlay.hidden = true;
+}
+
+// Close the connection on purpose (Cancel, Try again, ...) without the "disconnected" handling kicking in
+function leaveRoom() {
+    clearJoinTimers();
+    if (joinConn) {
+        joinConn._leaving = true;
+        try { joinConn.close(); } catch (e) {}
+    }
+    joinConn = null;
+    const oldPeer = peer;
+    peer = null;
+    if (oldPeer) { try { oldPeer.destroy(); } catch (e) {} }
+    activeConnections = [];
+}
+
+function showKeypadAgain() {
+    hideJoinOverlay();
+    document.getElementById('screenClient').style.display = 'none';
+    document.getElementById('screenKeypad').style.display = 'flex';
+    keypadClear();
+    // A scanned link (?room=1234) must not auto-join again on reload
+    if (new URLSearchParams(location.search).has('room')) history.replaceState(null, '', location.pathname);
 }
 
 // --- ROOM ACCESS APPROVAL ---
@@ -346,7 +450,8 @@ function markJoinedHost(conn, hostName) {
     conn._approved = true;
     if (!activeConnections.includes(conn)) activeConnections.push(conn);
     updateClientStatus(`Connected to ${hostName || 'Host'}!`, 'green');
-    showToast('Connected! Ready to transfer.', 'success');
+    hideJoinOverlay();
+    showToast(hostName ? `Connected to ${hostName}` : 'Connected! Ready to transfer.', 'success');
 }
 
 // Setup DataChannel Event Handlers
@@ -361,6 +466,14 @@ function setupConnectionHandlers(conn) {
         } else {
             updateClientStatus('Waiting for Host to accept...', 'yellow');
             try { conn.send({ type: 'join_request', device: describeThisDevice(), name: getDeviceName() }); } catch (e) {}
+            if (conn === joinConn) {
+                showJoinState('waiting');
+                joinTimers.push(setTimeout(() => {
+                    if (joinState === 'waiting' && conn === joinConn) {
+                        showJoinState('waiting', 'Still waiting… The host may have PyShare in the background. Ask them to check their screen and tap Allow.');
+                    }
+                }, 20000));
+            }
         }
     });
 
@@ -380,7 +493,8 @@ function setupConnectionHandlers(conn) {
             if (data && data.type === 'join_declined') {
                 conn._declined = true;
                 updateClientStatus('Host declined the connection', 'red');
-                showToast('The host declined your request', 'error');
+                clearJoinTimers();
+                showJoinState('declined');
                 return;
             }
             // 'join_accepted', or any data from a host on an older version, means we're in.
@@ -405,9 +519,13 @@ function setupConnectionHandlers(conn) {
             }
             if (wasApproved) showToast('Peer disconnected', 'warning');
         } else {
-            if (!conn._declined) {
+            if (!conn._declined && !conn._leaving) {
                 updateClientStatus('Disconnected from Host', 'red');
-                showToast('Disconnected from Host', 'warning');
+                if (conn === joinConn) {
+                    clearJoinTimers();
+                    // Joined then lost the host, or the host closed the connection before answering
+                    showJoinState(wasApproved ? 'disconnected' : 'failed', wasApproved ? '' : 'The host closed the connection before accepting. Try again, or ask them for a new PIN.');
+                }
             }
             pendingFileRequests.clear();
         }
@@ -1010,7 +1128,7 @@ function renderReceivedFilesUI() {
 
         list.innerHTML = receivedFilesList.map(f => `
             <li class="file-row">
-                <div class="file-icon">${getSmartIcon(f.category, f.ext)}</div>
+                <div class="file-icon ${/^[a-z]+$/.test(f.category || '') ? 'cat-' + f.category : ''}">${getSmartIcon(f.category, f.ext)}</div>
                 <div class="file-details">
                     <a href="#" data-action="preview" data-file-id="${escapeHtml(f.id)}" class="file-name" title="${escapeHtml(f.name)}">
                         ${escapeHtml(f.name)}
@@ -1340,6 +1458,19 @@ registerActions({
     startJoin: () => startJoinMode(),
     copyShareLink: () => copyShareLink(),
     keypadDigit: (el) => keypadAdd(el.dataset.digit),
+
+    // Join card (guest)
+    joinCancel: () => { leaveRoom(); showKeypadAgain(); },
+    joinNewPin: () => { leaveRoom(); showKeypadAgain(); },
+    joinRetry: () => { leaveRoom(); connectToHost(joinPin); },
+    joinBackToStart: () => {
+        leaveRoom();
+        hideJoinOverlay();
+        document.getElementById('screenClient').style.display = 'none';
+        document.getElementById('screenLanding').style.display = 'flex';
+        if (new URLSearchParams(location.search).has('room')) history.replaceState(null, '', location.pathname);
+    },
+    joinStay: () => hideJoinOverlay(),
     keypadClear: () => keypadClear(),
     keypadBack: () => keypadBack(),
 
