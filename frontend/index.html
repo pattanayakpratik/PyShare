@@ -250,6 +250,27 @@
             width: 100%;
         }
 
+        /* Guest: round download button on the host's files (download / requesting / progress ring / done) */
+        .catalog-dl-btn { position: relative; }
+        .catalog-dl-btn.is-primary {
+            background: linear-gradient(135deg, #0284c7, #2563eb 55%, #7c3aed);
+            border-color: transparent;
+            color: #fff;
+            box-shadow: 0 4px 14px rgba(37, 99, 235, 0.35);
+        }
+        .catalog-dl-btn.is-primary:hover { filter: brightness(1.1); }
+        .catalog-dl-btn.is-done { color: var(--accent-green); border-color: rgba(16, 185, 129, 0.45); }
+        .catalog-dl-btn:disabled { cursor: progress; transform: none; }
+        .catalog-dl-btn.is-busy:hover { background: var(--btn-secondary-bg); color: var(--text-main); box-shadow: var(--shadow-sm); transform: none; }
+        .dl-spin { animation: dlSpin 0.9s linear infinite; }
+        @keyframes dlSpin { to { transform: rotate(360deg); } }
+        .dl-ring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); }
+        .dl-ring circle { fill: none; stroke-width: 3; }
+        .dl-ring-track { stroke: rgba(148, 163, 184, 0.3); }
+        .dl-ring-fill { stroke: var(--accent-cyan); stroke-linecap: round; transition: stroke-dasharray 0.2s ease; }
+        .dl-pct { position: relative; font-size: 9px; font-weight: 800; color: var(--text-main); }
+        @media (prefers-reduced-motion: reduce) { .dl-spin { animation: none; } }
+
         /* Joining a room: full-screen status card on the guest device (connecting, waiting, declined, ...) */
         .join-overlay {
             position: fixed;

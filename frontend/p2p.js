@@ -1159,38 +1159,26 @@ function renderPeerCatalog(files) {
         const isTransferring = !!activeTransfers[f.id];
         const isPending = pendingFileRequests.has(f.id);
 
-        let btnContent = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Download';
-        let btnClass = 'btn-primary';
-        let btnDisabled = '';
-        let btnStyle = 'padding:4px 10px; font-size:11px; border-radius:8px;';
-
+        let view = catalogButtonView('idle');
         if (isDownloaded) {
-            btnContent = 'Downloaded';
-            btnClass = 'btn-secondary';
-            btnStyle += ' color:var(--accent-green); border-color:var(--accent-green);';
+            view = catalogButtonView('downloaded');
         } else if (isTransferring) {
             const tr = activeTransfers[f.id];
-            const pct = tr ? Math.min(100, Math.round((tr.receivedBytes / (tr.meta?.size || 1)) * 100)) : 0;
-            btnContent = `${pct}%`;
-            btnClass = 'btn-secondary';
-            btnDisabled = 'disabled';
-            btnStyle += ' opacity:0.7; cursor:not-allowed;';
+            view = catalogButtonView('downloading', tr ? (tr.receivedBytes / (tr.meta?.size || 1)) * 100 : 0);
         } else if (isPending) {
-            btnContent = 'Requesting...';
-            btnClass = 'btn-secondary';
-            btnDisabled = 'disabled';
-            btnStyle += ' opacity:0.7; cursor:not-allowed;';
+            view = catalogButtonView('pending');
         }
+        const catClass = /^[a-z]+$/.test(f.category || '') ? `cat-${f.category}` : '';
 
         return `
             <li class="file-row">
-                <div class="file-icon">${getSmartIcon(f.category, f.ext)}</div>
+                <div class="file-icon ${catClass}">${getSmartIcon(f.category, f.ext)}</div>
                 <div class="file-details">
                     <span class="file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
                     <div class="file-size">${formatSize(f.size)}</div>
                 </div>
                 <div class="file-actions">
-                    <button id="btn_dl_${escapeHtml(f.id)}" class="${btnClass}" ${btnDisabled} data-action="requestFile" data-file-id="${escapeHtml(f.id)}" style="${btnStyle}">${btnContent}</button>
+                    <button type="button" id="btn_dl_${escapeHtml(f.id)}" class="action-circle-btn catalog-dl-btn ${view.cls}" ${view.disabled ? 'disabled' : ''} data-action="requestFile" data-file-id="${escapeHtml(f.id)}" title="${view.label}" aria-label="${view.label}">${view.html}</button>
                 </div>
             </li>
         `;
@@ -1198,39 +1186,36 @@ function renderPeerCatalog(files) {
 }
 
 // Update catalog download button state in real time
+// Round download button on the host's files (guest). The old wide "Download" label squeezed file names;
+// the icon keeps all four states: download, requesting, a progress ring with %, downloaded.
+const CATALOG_ICONS = {
+    download: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+    spinner: '<svg class="dl-spin" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg>',
+    done: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
+};
+
+function catalogButtonView(state, pct = 0) {
+    if (state === 'pending') return { cls: 'is-busy', html: CATALOG_ICONS.spinner, label: 'Requesting the file…', disabled: true };
+    if (state === 'downloading') {
+        const p = Math.max(0, Math.min(100, Math.round(pct)));
+        const ring = `<svg class="dl-ring" viewBox="0 0 36 36" aria-hidden="true"><circle class="dl-ring-track" cx="18" cy="18" r="15"/>`
+            + `<circle class="dl-ring-fill" cx="18" cy="18" r="15" stroke-dasharray="${(p * 0.9425).toFixed(1)} 94.25"/></svg>`;
+        return { cls: 'is-busy is-progress', html: `${ring}<span class="dl-pct">${p}</span>`, label: `Downloading, ${p}%`, disabled: true };
+    }
+    if (state === 'downloaded') return { cls: 'is-done', html: CATALOG_ICONS.done, label: 'Downloaded. Tap to download again', disabled: false };
+    return { cls: 'is-primary', html: CATALOG_ICONS.download, label: 'Download', disabled: false };
+}
+
 function updateCatalogButtonState(fileId, state, pct = 0) {
     const btn = document.getElementById('btn_dl_' + fileId);
     if (!btn) return;
-
-    if (state === 'pending') {
-        btn.disabled = true;
-        btn.className = 'btn-secondary';
-        btn.style.opacity = '0.7';
-        btn.style.cursor = 'not-allowed';
-        btn.innerHTML = 'Requesting...';
-    } else if (state === 'downloading') {
-        btn.disabled = true;
-        btn.className = 'btn-secondary';
-        btn.style.opacity = '0.7';
-        btn.style.cursor = 'not-allowed';
-        btn.innerHTML = `${pct}%`;
-    } else if (state === 'downloaded') {
-        btn.disabled = false;
-        btn.className = 'btn-secondary';
-        btn.style.opacity = '1';
-        btn.style.cursor = 'pointer';
-        btn.style.color = 'var(--accent-green)';
-        btn.style.borderColor = 'var(--accent-green)';
-        btn.innerHTML = 'Downloaded';
-    } else {
-        btn.disabled = false;
-        btn.className = 'btn-primary';
-        btn.style.opacity = '1';
-        btn.style.cursor = 'pointer';
-        btn.style.color = '';
-        btn.style.borderColor = '';
-        btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Download';
-    }
+    const view = catalogButtonView(state, pct);
+    btn.className = `action-circle-btn catalog-dl-btn ${view.cls}`;
+    btn.disabled = view.disabled;
+    btn.innerHTML = view.html;
+    btn.title = view.label;
+    btn.setAttribute('aria-label', view.label);
+    btn.removeAttribute('style');
 }
 
 // --- LIGHTBOX PREVIEW MODAL ---
