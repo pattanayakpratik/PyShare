@@ -10,6 +10,7 @@ const PRECACHE_RESOURCES = [
   '/client_styles.css',
   '/scripts.js',
   '/js/core/actions.js',
+  '/js/core/chat.js',
   '/js/core/dialogs.js',
   '/js/core/feedback-form.js',
   '/js/core/format.js',
