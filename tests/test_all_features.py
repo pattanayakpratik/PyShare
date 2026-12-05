@@ -1732,6 +1732,43 @@ class TestPyShareAllFeatures(unittest.TestCase):
             conn.close()
         print("  [PASS] Step 6.1: Refused requests always get their answer (no connection resets)")
 
+    def test_38_web_has_the_same_quick_chat_as_the_app(self):
+        """The web (P2P) page has the app's Quick Chat instead of the old single shared-clipboard text:
+        same chat sheet, message markup from one shared module, entry points hidden until a room is open."""
+        read = lambda *parts: open(os.path.join(main.ASSET_DIR, *parts), encoding="utf-8").read()
+        page, p2p, scripts, chat = read("index.html"), read("p2p.js"), read("scripts.js"), read("js", "core", "chat.js")
+
+        # Chat sheet like the app's, no leftovers of the shared clipboard
+        for needle in ('class="modal-backdrop chat-sheet"', 'id="clipboardChatList"', 'id="chatMessageCount"',
+                       'data-submit="sendChat"', 'id="clipboardInput"'):
+            self.assertIn(needle, page)
+        for gone in ("Shared Clipboard", "clipboardCurrent", "openClipboard", "sendClipboard"):
+            self.assertNotIn(gone, page)
+        for gone in ("renderClipboardText", "sendClipboardP2P", "legacyCopy("):
+            self.assertNotIn(gone, p2p)
+
+        # Navbar button + menu item, both hidden until a room is open, both carry the unread badge
+        entries = re.findall(r'<button[^>]*data-chat-entry[^>]*>', page)
+        self.assertEqual(len(entries), 2, "expected the navbar chat button and the menu item")
+        for tag in entries:
+            self.assertIn(" hidden", tag)
+            self.assertIn('data-action="toggleChat"', tag)
+        self.assertEqual(page.count("data-chat-badge"), 2)
+
+        # One message renderer / copy helper for both the app and the web
+        for name in ("copyToClipboard", "copyChatMessage", "chatMessageHtml"):
+            self.assertIn(f"export function {name}", chat)
+            self.assertNotRegex(scripts, r"\bfunction " + name + r"\b")
+            self.assertNotRegex(p2p, r"\bfunction " + name + r"\b")
+        self.assertIn("./js/core/chat.js", p2p)
+        self.assertIn("./js/core/chat.js", scripts)
+
+        # Older versions sent 'clipboard' messages: still shown, as chat
+        self.assertIn("msg.type === 'chat' || msg.type === 'clipboard'", p2p)
+        # Offline/installed app gets the module too
+        self.assertIn("'/js/core/chat.js'", read("sw.js"))
+        print("  [PASS] Step 6.2: Web P2P page has the app's Quick Chat (shared module, hidden until a room opens)")
+
 
 if __name__ == "__main__":
     suite = unittest.TestLoader().loadTestsFromTestCase(TestPyShareAllFeatures)
