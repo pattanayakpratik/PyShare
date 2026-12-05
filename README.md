@@ -42,7 +42,7 @@ PyShare is built around complete flexibility: **downloading an app is 100% optio
 | **Network** | Any Wi-Fi, Hotspot, 4G/5G | 100% Offline Wi-Fi LAN / Hotspot + Cloudflare Tunnel |
 | **Transfer Speed** | Peer-to-Peer WebRTC DataChannels | Ultra-fast Local Stream (**50–100 MB/s**) |
 | **File Storage** | Direct in-browser download & Lightbox | Auto-saved to customizable `Received_Files`; shared files staged directly on-the-fly |
-| **Clipboard** | Synced Web Clipboard modal | Native 1-click Windows OS Clipboard Push |
+| **Chat & Clipboard** | Quick Chat between devices (links, 1-tap Copy) | Quick Chat + 1-click Windows clipboard push |
 
 > [!TIP]
 > **Data Usage & Offline Sharing Clarification:**
@@ -292,6 +292,8 @@ flowchart TD
 
 <span id="usage-guide"></span>
 ## 🖥️ Usage Guide
+
+> Not sure which version has which feature? See [docs/VERSIONS.md](docs/VERSIONS.md).
 
 ### 1. Launch PyShare
 * **Desktop App:** Double-click `PyShare.exe`.

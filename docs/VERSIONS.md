@@ -1,0 +1,103 @@
+# PyShare: which version has what
+
+PyShare is three different things that share one codebase. This page says which one is which,
+what each one can do, and which files belong to it.
+
+## The three versions at a glance
+
+| | 1. Desktop app (Host) | 2. Phone page (Client) | 3. Web version (P2P) |
+| :--- | :--- | :--- | :--- |
+| **What it is** | `PyShare.exe` on a Windows PC: runs a local server | The page a phone opens after scanning the PC's QR | Browser-to-browser sharing, no app needed |
+| **Who uses it** | The PC owner | Any phone/laptop on the same Wi-Fi as the PC | Anyone, any device, any network |
+| **Where it opens** | `http://localhost:8010/host` (the app window) | `http://192.168.x.x:8010/client` | [pyshare.vercel.app](https://pyshare.vercel.app) (also `/p2p` inside the app) |
+| **Needs the PC app running?** | It *is* the app | Yes | No |
+| **Internet needed?** | No | No | Only for the first handshake (~50 KB) |
+| **How files travel** | Through the PC's server | Through the PC's server | Directly between the two browsers (WebRTC) |
+| **`data-pyshare-mode`** | `app` | `app` | `web` (on Vercel) / `app` (when opened from the app) |
+
+> A device joins the **Desktop app** with a PIN, a QR scan or a "knock" (login page).
+> A device joins the **Web version** with the 4-digit room PIN or the room's QR/link.
+> The two do not mix: a phone on the Phone page cannot talk to a Web-version room, and the other way round.
+
+## Features: who has what
+
+✅ = has it · ➖ = not there (and why)
+
+### Sharing files
+
+| Feature | Desktop app | Phone page | Web version |
+| :--- | :---: | :---: | :---: |
+| Send files | ✅ add to "Shared" (files stay where they are on the PC, no copy) | ✅ send to the PC | ✅ to everyone in the room |
+| Send a whole folder | ✅ | ✅ | ➖ |
+| Receive files | ✅ saved to `Received_Files` | ✅ download from the PC's shared list | ✅ download in the browser |
+| Preview (images, video, text) | ✅ | ✅ | ✅ |
+| Upload queue (progress, minimize) | ✅ | ✅ | ✅ |
+| Open folder in File Explorer | ✅ | ➖ (phone) | ➖ (browser) |
+
+### Chat
+
+| Feature | Desktop app | Phone page | Web version |
+| :--- | :---: | :---: | :---: |
+| Quick Chat (bubbles, names, links, Copy) | ✅ "Clipboard" tab in the hub | ✅ chat button + menu | ✅ chat button + menu (shown once in a room) |
+| Unread badge + toast | ✅ | ✅ | ✅ |
+| Keeps the last 30 messages | ✅ on the PC server | ✅ (from the PC) | ✅ in the room (new joiners get the history) |
+| Attach a file / screenshot in chat | ✅ | ✅ | ➖ use file sharing instead |
+| Clear chat | ✅ host only | ➖ | ➖ (gone when the room closes) |
+| Auto-copy incoming messages to the PC clipboard | ✅ | ➖ | ➖ |
+| Send the PC clipboard to all devices | ✅ | ➖ | ➖ |
+
+### Connecting and security
+
+| Feature | Desktop app | Phone page | Web version |
+| :--- | :---: | :---: | :---: |
+| PIN | ✅ rotating (30 s) or static | enters it on the login page | ✅ 4-digit room PIN |
+| QR code | ✅ PyShare-styled, made in memory (never saved to disk) | scans it | ✅ room QR |
+| Knock (ask to join without a PIN) | ✅ accept / decline | ✅ knock button on login | ✅ the host always accepts or declines each device |
+| Join card (connecting / waiting / declined / disconnected) | ➖ | ➖ | ✅ guest side |
+| Connected devices list | ✅ "Peers" tab | ➖ | ➖ only a "connected" badge (the host still approves each device by name) |
+| Activity log | ✅ "Log" tab | ➖ | ➖ |
+| Internet sharing (Cloudflare tunnel) | ✅ | opens the tunnel link | ➖ (already online) |
+| Stop the server | ✅ | ➖ | ➖ |
+
+### Everything else
+
+| Feature | Desktop app | Phone page | Web version |
+| :--- | :---: | :---: | :---: |
+| Device name | ✅ rename this PC | ✅ rename this device | ✅ rename this device |
+| Light / dark theme | ✅ | ✅ | ✅ |
+| Help & Feedback | ✅ | ✅ | ✅ |
+| How-To Guide | ✅ | ✅ | ✅ |
+| Check for Updates | ✅ | ➖ | ➖ (hidden on the web, `data-pyshare-only="app"`) |
+| "Get Desktop App" (direct installer download) | ➖ (already have it) | ✅ | ✅ (`data-pyshare-only="web"`) |
+| Link to the Web version | ✅ menu | ✅ menu | it *is* the web version |
+| Works offline / installable | ✅ | ✅ (service worker) | ➖ |
+| Custom 404 page | ✅ | ✅ | ✅ |
+
+## Which file belongs to which version
+
+| File(s) in `frontend/` | Version | Notes |
+| :--- | :--- | :--- |
+| `landing.html`, `landing.js` | Desktop app | Start screen of the app: host, or join another PC |
+| `host.html`, `host_scripts.js`, `host_styles.css` | Desktop app | Host dashboard |
+| `login.html`, `login.js` | Phone page | PIN / QR / knock before the phone page |
+| `client.html`, `client_styles.css` | Phone page | `client_styles.css` is also used by `index.html` (chat sheet) |
+| `scripts.js` | Phone page + Desktop app | Shared app logic; `host_scripts.js` imports from it |
+| `sw.js` | Phone page + Desktop app | Offline cache |
+| `index.html`, `p2p.js` | Web version | Also served by the app at `/p2p` |
+| `guide.html`, `guide.js`, `404.html` | All | |
+| `styles.css` | All | Base styles |
+| `js/core/*.js` | All | Shared modules: toast, theme, menu, dialogs, upload queue, **chat**, … |
+
+The backend (`backend/main.py`) only serves the Desktop app and the Phone page.
+The Web version needs no backend: PeerJS handles the handshake, then the browsers talk directly.
+
+## Rules to keep them apart
+
+- **Show something only in the app / only on the web:** add `data-pyshare-only="app"` or `data-pyshare-only="web"`.
+  `styles.css` hides it in the other mode.
+- **Deploys:**
+  - Vercel publishes only the Web version (`.vercelignore` lists the app-only files).
+  - The PyInstaller spec ships everything the app needs.
+  - Adding a new shared file under `js/core/` means adding it to `sw.js` and to the CI asset list in `.github/workflows/ci.yml`.
+- **One look everywhere:** chat bubbles, toasts, dialogs, the menu and the upload queue come from `js/core/`.
+  Change them there, not in a page file.
