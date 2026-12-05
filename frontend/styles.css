@@ -1112,6 +1112,33 @@ body::after {
     line-height: 1.5;
 }
 
+/* Web P2P chat entry points: only shown inside a room (.icon-btn / menu items set display) */
+[data-chat-entry][hidden] { display: none !important; }
+
+/* Red unread count on the chat button (JS toggles display) */
+.chat-unread-badge {
+    position: absolute;
+    top: -3px;
+    right: -3px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 3px;
+    border-radius: 9999px;
+    background: #ef4444;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 800;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 0 8px rgba(239, 68, 68, 0.6);
+    pointer-events: none;
+}
+.chat-unread-badge-inline {
+    position: static;
+    margin-left: auto;
+    box-shadow: none;
+}
+
 /* Bigger hit areas on touch screens (WCAG 2.5.8 / platform guidance) */
 @media (pointer: coarse) {
     .action-circle-btn { width: 38px; height: 38px; }

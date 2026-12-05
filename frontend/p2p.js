@@ -9,6 +9,7 @@ import { getSmartIcon } from './js/core/icons.js';
 import { showToast } from './js/core/toast.js';
 import { applySavedTheme } from './js/core/theme.js';
 import { registerActions } from './js/core/actions.js';
+import { copyToClipboard, copyChatMessage, chatMessageHtml } from './js/core/chat.js';
 import { showPyShareConfirm, showPySharePrompt, closeNavMenu } from './js/core/shell.js';
 
 applySavedTheme();
@@ -94,6 +95,8 @@ function startHostMode() {
 
     document.getElementById('screenLanding').style.display = 'none';
     document.getElementById('screenHost').style.display = 'flex';
+    resetChat();
+    setChatEntryVisible(true);
     document.getElementById('hostPinDisplay').innerText = currentPin;
     generateHostQR(currentPin);
     updateConnectionStatus('Ready! Waiting for device to scan...', 'blue');
@@ -206,14 +209,10 @@ function copyShareLink() {
     const linkEl = document.getElementById('hostShareLink');
     const url = linkEl ? linkEl.dataset.url : (window.location.origin + window.location.pathname + '?room=' + currentPin);
     if (!url) return;
-    // navigator.clipboard only exists on secure origins; on http://192.168.x.x use the fallback
-    if (navigator.clipboard && window.isSecureContext) {
-        navigator.clipboard.writeText(url).then(() => {
-            showToast('Share link copied to clipboard!', 'copy');
-        }, () => legacyCopy(url));
-    } else {
-        legacyCopy(url);
-    }
+    copyToClipboard(url).then((ok) => {
+        if (ok) showToast('Share link copied to clipboard!', 'copy');
+        else showToast('Could not copy. Share the room PIN instead.', 'error');
+    });
 }
 
 // Start as Mobile Client (Join Mode)
@@ -234,6 +233,8 @@ function connectToHost(pin) {
     document.getElementById('screenClient').style.display = 'flex';
     updateClientStatus('Connecting to peer...', 'yellow');
     joinPin = pin;
+    resetChat();
+    setChatEntryVisible(true);
     showJoinState('connecting');
 
     const targetPeerId = 'pyshare-v4-' + pin;
@@ -352,6 +353,7 @@ function leaveRoom() {
 
 function showKeypadAgain() {
     hideJoinOverlay();
+    setChatEntryVisible(false);
     document.getElementById('screenClient').style.display = 'none';
     document.getElementById('screenKeypad').style.display = 'flex';
     keypadClear();
@@ -438,6 +440,8 @@ function askHostToApprove(conn, deviceLabel) {
             document.getElementById('hostConnectedBadge').style.display = 'flex';
             showToast('Peer connected! Ready to transfer.', 'success');
             syncSharedFilesToPeer(conn);  // Send the current shared-files catalog
+            sendChatHistory(conn);        // ...and the chat so far
+            renderChat();
         } else {
             try { conn.send({ type: 'join_declined' }); } catch (e) {}
             setTimeout(() => { try { conn.close(); } catch (e) {} }, 400);
@@ -451,6 +455,7 @@ function markJoinedHost(conn, hostName) {
     if (!activeConnections.includes(conn)) activeConnections.push(conn);
     updateClientStatus(`Connected to ${hostName || 'Host'}!`, 'green');
     hideJoinOverlay();
+    renderChat();
     showToast(hostName ? `Connected to ${hostName}` : 'Connected! Ready to transfer.', 'success');
 }
 
@@ -695,10 +700,13 @@ async function handleIncomingData(msg, conn) {
         }
     }
 
-    // 6. Universal Shared Clipboard
-    else if (msg.type === 'clipboard') {
-        renderClipboardText(msg.text);
-        showToast('Clipboard updated by peer!', 'copy');
+    // 6. Quick Chat (older versions sent a single shared-clipboard text: shown as a message)
+    else if (msg.type === 'chat' || msg.type === 'clipboard') {
+        receiveChatMessage(msg, conn);
+    }
+    else if (msg.type === 'chat_history' && !isHost) {
+        (Array.isArray(msg.messages) ? msg.messages.slice(-MAX_CHAT_MESSAGES) : []).forEach(m => addChatMessage(normalizeChat(m, conn)));
+        renderChat();
     }
 }
 
@@ -1274,72 +1282,141 @@ function closePreview() {
     if (body) body.innerHTML = '';
 }
 
-// --- SHARED CLIPBOARD ---
-let currentClipboardText = "";
+// --- QUICK CHAT (peer to peer) ---
+// The same chat as the app: bubbles, names, Copy, unread badge. Messages travel over the data channel.
+// With several guests the host passes each message on, and a device that joins gets the chat so far.
+const MAX_CHAT_MESSAGES = 30;
+let chatMessages = [];   // { id, text, sender, fromHost, ts, own }
+let chatUnread = 0;
 
-function renderClipboardText(text) {
-    currentClipboardText = text || "";
-    const display = document.getElementById('clipboardCurrent');
-    if (!display) return;
-    if (text && text.trim().length > 0) {
-        display.innerHTML = `
-            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:80%; font-size:12px;">${escapeHtml(text)}</span>
-            <button class="btn-secondary" data-action="copyClipboardText" style="padding:4px 10px; font-size:11px;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy</button>
-        `;
-    } else {
-        display.innerHTML = `<span style="color:var(--text-sub); font-size:12px;">Clipboard is empty.</span>`;
+function newChatId() {
+    return 'm_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+// Messages come from other devices: keep only plain, bounded values
+function normalizeChat(raw, conn) {
+    if (!raw || typeof raw.text !== 'string' || !raw.text.trim()) return null;
+    const fromHost = raw.type === 'clipboard' ? !isHost : !!raw.fromHost;   // old clipboard text: from the other side
+    return {
+        id: (typeof raw.id === 'string' && raw.id.length <= 40) ? raw.id : newChatId(),
+        text: raw.text.slice(0, 5000),
+        sender: cleanDeviceName(raw.sender) || (conn && conn._peerName) || (fromHost ? 'Host' : 'Device'),
+        fromHost,
+        ts: Number(raw.ts) || Date.now(),
+        own: false,
+    };
+}
+
+function addChatMessage(m) {
+    if (!m || chatMessages.some(x => x.id === m.id)) return false;
+    chatMessages.push(m);
+    chatMessages.sort((a, b) => a.ts - b.ts);   // history can arrive after newer live messages
+    if (chatMessages.length > MAX_CHAT_MESSAGES) chatMessages = chatMessages.slice(-MAX_CHAT_MESSAGES);
+    return true;
+}
+
+function isChatOpen() {
+    const modal = document.getElementById('clipboardModal');
+    return !!modal && modal.classList.contains('open');
+}
+
+function renderChat() {
+    const count = document.getElementById('chatMessageCount');
+    if (count) count.textContent = `${chatMessages.length}/${MAX_CHAT_MESSAGES}`;
+    const list = document.getElementById('clipboardChatList');
+    if (!list) return;
+    if (!chatMessages.length) {
+        const connected = activeConnections.some(c => c._approved);
+        list.innerHTML = `<div class="hub-empty">${connected ? 'No messages yet. Send text or a link to the other device.' : 'Messages show up here once a device is connected.'}</div>`;
+        return;
+    }
+    list.innerHTML = chatMessages.map(m => chatMessageHtml({
+        text: m.text,
+        sender: m.own ? 'You' : m.sender,
+        timeText: new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        role: m.own ? 'self' : (m.fromHost ? 'host' : 'peer'),
+    })).join('');
+    list.scrollTop = list.scrollHeight;
+}
+
+function updateChatBadges() {
+    document.querySelectorAll('[data-chat-badge]').forEach(el => {
+        el.textContent = chatUnread > 99 ? '99+' : String(chatUnread);
+        el.style.display = chatUnread > 0 ? 'inline-flex' : 'none';
+    });
+}
+
+function receiveChatMessage(raw, conn) {
+    const m = normalizeChat(raw, conn);
+    if (!addChatMessage(m)) return;
+    if (isHost) {
+        // Pass it on to the other devices in the room
+        const out = { type: 'chat', id: m.id, text: m.text, sender: m.sender, fromHost: false, ts: m.ts };
+        activeConnections.forEach(c => { if (c !== conn && c._approved) { try { c.send(out); } catch (e) {} } });
+    }
+    renderChat();
+    if (!isChatOpen()) {
+        chatUnread++;
+        updateChatBadges();
+        showToast(`${m.sender}: ${m.text.length > 60 ? m.text.slice(0, 57) + '…' : m.text}`, 'chat');
+        if (navigator.vibrate) navigator.vibrate([40, 30, 40]);
     }
 }
 
-function copyClipboardText(text) {
-    const textToCopy = (typeof text === 'string' && text) ? text : currentClipboardText;
-    if (!textToCopy) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(textToCopy).then(() => {
-            showToast('Copied to clipboard!', 'copy');
-        }).catch(() => {
-            legacyCopy(textToCopy);
-        });
-    } else {
-        legacyCopy(textToCopy);
-    }
+// Host: a device that just joined gets the conversation so far
+function sendChatHistory(conn) {
+    if (!chatMessages.length) return;
+    const messages = chatMessages.map(m => ({
+        id: m.id, text: m.text, ts: m.ts,
+        sender: m.own ? deviceDisplayName() : m.sender,
+        fromHost: m.own ? true : m.fromHost,
+    }));
+    try { conn.send({ type: 'chat_history', messages }); } catch (e) {}
 }
 
-function legacyCopy(val) {
-    try {
-        const ta = document.createElement('textarea');
-        ta.value = val;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        showToast('Copied to clipboard!', 'copy');
-    } catch(e) {
-        showToast('Could not copy to clipboard', 'error');
-    }
-}
-
-function sendClipboardP2P() {
+function sendChat() {
     const input = document.getElementById('clipboardInput');
-    if (!input || !input.value.trim()) return;
-
-    const text = input.value.trim();
-    renderClipboardText(text);
-
-    if (activeConnections.length > 0) {
-        activeConnections.forEach(conn => {
-            conn.send({
-                type: 'clipboard',
-                text: text
-            });
-        });
-        input.value = '';
-        showToast('Shared with peer!', 'chat');
-    } else {
-        showToast('No peer connected to receive text', 'warning');
+    const text = input ? input.value.trim() : '';
+    if (!text) return;
+    const targets = activeConnections.filter(c => c._approved);
+    if (!targets.length) {
+        showToast('No device connected yet', 'warning');
+        return;
     }
+    const m = { id: newChatId(), text: text.slice(0, 5000), sender: deviceDisplayName(), fromHost: isHost, ts: Date.now(), own: true };
+    addChatMessage(m);
+    const out = { type: 'chat', id: m.id, text: m.text, sender: m.sender, fromHost: m.fromHost, ts: m.ts };
+    targets.forEach(c => { try { c.send(out); } catch (e) {} });
+    input.value = '';
+    renderChat();
+}
+
+function toggleChat(open) {
+    const modal = document.getElementById('clipboardModal');
+    if (!modal) return;
+    const show = typeof open === 'boolean' ? open : !modal.classList.contains('open');
+    modal.classList.toggle('open', show);
+    if (show) {
+        chatUnread = 0;
+        updateChatBadges();
+        renderChat();
+        const input = document.getElementById('clipboardInput');
+        if (input) setTimeout(() => input.focus(), 100);
+    }
+}
+
+// A new room starts with an empty chat
+function resetChat() {
+    chatMessages = [];
+    chatUnread = 0;
+    updateChatBadges();
+    renderChat();
+}
+
+// The chat buttons only make sense inside a room
+function setChatEntryVisible(visible) {
+    document.querySelectorAll('[data-chat-entry]').forEach(el => { el.hidden = !visible; });
+    if (!visible) toggleChat(false);
 }
 
 // Keypad Input Controller for Joining
@@ -1435,8 +1512,13 @@ window.addEventListener('DOMContentLoaded', () => {
 const closeMenu = () => closeNavMenu();
 registerActions({
     // Page-specific menu items (shared navbar/menu actions are registered by js/core/shell.js)
-    openClipboard: () => { document.getElementById('clipboardModal').classList.add('open'); closeMenu(); },
     renameDevice: () => promptDeviceName(),
+
+    // Quick Chat
+    toggleChat: () => { toggleChat(); closeMenu(); },
+    closeChat: () => toggleChat(false),
+    sendChat: () => sendChat(),
+    copyChatMessage: (el) => copyChatMessage(el, el.dataset.text),
 
     // Rooms
     startHost: () => startHostMode(),
@@ -1453,6 +1535,8 @@ registerActions({
         hideJoinOverlay();
         document.getElementById('screenClient').style.display = 'none';
         document.getElementById('screenLanding').style.display = 'flex';
+        setChatEntryVisible(false);
+        keypadClear();   // "Join a Room" again must start with an empty PIN, not the old room's
         if (new URLSearchParams(location.search).has('room')) history.replaceState(null, '', location.pathname);
     },
     joinStay: () => hideJoinOverlay(),
@@ -1466,8 +1550,4 @@ registerActions({
     requestFile: (el) => requestFileFromHost(el.dataset.fileId),
     closePreview: () => closePreview(),
 
-    // Shared clipboard
-    closeClipboard: () => document.getElementById('clipboardModal').classList.remove('open'),
-    sendClipboard: () => sendClipboardP2P(),
-    copyClipboardText: () => copyClipboardText(),
 });
