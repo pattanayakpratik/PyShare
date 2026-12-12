@@ -10,6 +10,7 @@ import { showToast } from './js/core/toast.js';
 import { applySavedTheme } from './js/core/theme.js';
 import { registerActions } from './js/core/actions.js';
 import { copyToClipboard, copyChatMessage, chatMessageHtml } from './js/core/chat.js';
+import { queueItemHtml, setQueueItemState, setCancelAllVisible } from './js/core/upload-queue.js';
 import { showPyShareConfirm, showPySharePrompt, closeNavMenu } from './js/core/shell.js';
 
 applySavedTheme();
@@ -26,6 +27,7 @@ let activeTransfers = {}; // fileId -> state
 let activeFileStreams = {}; // fileId -> FileSystemWritableFileStream
 let peerCatalogFiles = [];
 let pendingFileRequests = new Set(); // fileId Set to prevent duplicate requests
+let cancelledIncoming = new Set(); // ids this device cancelled: their late data is ignored
 let lastSpeedCheck = Date.now();
 let lastSpeedLoaded = 0;
 
@@ -452,6 +454,7 @@ function askHostToApprove(conn, deviceLabel) {
 
 function markJoinedHost(conn, hostName) {
     conn._approved = true;
+    if (hostName) conn._peerName = hostName;
     if (!activeConnections.includes(conn)) activeConnections.push(conn);
     updateClientStatus(`Connected to ${hostName || 'Host'}!`, 'green');
     hideJoinOverlay();
@@ -513,9 +516,12 @@ function setupConnectionHandlers(conn) {
         clearTimeout(conn._approvalTimer);
         const wasApproved = conn._approved;
         activeConnections = activeConnections.filter(c => c !== conn);
+        const waiting = (conn._sendQueue || []).map(q => q.fileId);
         if (conn._sendQueue) conn._sendQueue = [];
         conn._isSending = false;
         conn._currentSendingId = null;
+        waiting.forEach(id => { if (!isSendingAnywhere(id)) finishQueueItem(id, 'error', 'Disconnected'); });
+        Object.keys(activeTransfers).forEach(id => { if (activeTransfers[id].conn === conn) dropIncoming(id, 'error', 'Disconnected'); });
 
         if (isHost) {
             if (activeConnections.length === 0) {
@@ -532,7 +538,7 @@ function setupConnectionHandlers(conn) {
                     showJoinState(wasApproved ? 'disconnected' : 'failed', wasApproved ? '' : 'The host closed the connection before accepting. Try again, or ask them for a new PIN.');
                 }
             }
-            pendingFileRequests.clear();
+            [...pendingFileRequests].forEach(id => dropIncoming(id, 'error', 'Disconnected'));
         }
     });
 
@@ -589,8 +595,13 @@ async function handleIncomingData(msg, conn) {
     // 1. File Metadata Arrival
     if (msg.type === 'file_start') {
         if (activeTransfers[msg.id]) return;
+        if (cancelledIncoming.has(msg.id)) {   // cancelled here before it started: skip it and its chunks
+            conn._activeRxId = null;
+            return;
+        }
         conn._activeRxId = msg.id;
         activeTransfers[msg.id] = {
+            conn,
             meta: msg,
             chunks: [],
             writeBuffer: [],
@@ -676,9 +687,23 @@ async function handleIncomingData(msg, conn) {
 
             showToast(`Saved: ${fileRecord.name}`, 'save');
         } catch (err) {
-            delete activeTransfers[msg.id];
-            updateCatalogButtonState(msg.id, 'idle');
+            dropIncoming(msg.id, 'error', 'Failed');
             showToast('Memory limit reached. For large multi-GB transfers, use PyShare Desktop App.', 'warning');
+        }
+    }
+
+    // 3b. The other device cancelled a transfer between us (either direction)
+    else if (msg.type === 'file_cancel') {
+        const id = String(msg.id || '').slice(0, 64);
+        const who = conn._peerName || (isHost ? 'The other device' : 'The host');
+        const incoming = activeTransfers[id];
+        if ((incoming && incoming.conn === conn) || (!incoming && pendingFileRequests.has(id))) {
+            const name = incoming ? incoming.meta.name : ((peerCatalogFiles.find(f => f.id === id) || {}).name || 'File');
+            dropIncoming(id, 'cancelled', 'Cancelled by sender');
+            showToast(`${who} cancelled ${name}`, 'warning');
+        } else if (stopOutgoing(id, conn)) {
+            if (!isSendingAnywhere(id)) finishQueueItem(id, 'cancelled', 'Cancelled by receiver');
+            showToast(`${who} cancelled the download`, 'warning');
         }
     }
 
@@ -831,6 +856,10 @@ function queueFileSend(file, conn, fileId) {
         return;
     }
     conn._sendQueue.push({ file, fileId });
+    if (!document.getElementById('q_' + fileId)) {
+        showFloatingQueue();
+        renderQueueItem(fileId, file.name, file.size, 'upload', `Waiting • ${formatSize(file.size)}`);
+    }
     processSendQueue(conn);
 }
 
@@ -845,9 +874,13 @@ async function processSendQueue(conn) {
     try {
         await streamFileToConnectionAsync(file, conn, fileId);
     } catch (err) {
-        console.error('P2P send error:', err);
-        showToast(`Transfer interrupted: ${file.name}`, 'error');
+        if (!(err instanceof TransferCancelled)) {
+            console.error('P2P send error:', err);
+            showToast(`Transfer interrupted: ${file.name}`, 'error');
+            if (!isSendingAnywhere(fileId, conn)) finishQueueItem(fileId, 'error', 'Interrupted');
+        }
     } finally {
+        if (conn._cancelSendId === fileId) conn._cancelSendId = null;
         conn._currentSendingId = null;
         conn._isSending = false;
         // Process next queued file sequentially
@@ -861,6 +894,7 @@ async function streamFileToConnectionAsync(file, conn, fileId) {
     const category = getCategory(ext);
 
     if (!conn.open) return;
+    if (conn._cancelSendId === fileId) throw new TransferCancelled();
 
     conn.send({
         type: 'file_start',
@@ -890,6 +924,7 @@ async function streamFileToConnectionAsync(file, conn, fileId) {
         if (!conn.open) {
             throw new Error('Connection closed during transfer');
         }
+        if (conn._cancelSendId === fileId) throw new TransferCancelled();
 
         const macroEnd = Math.min(offset + MACRO_READ_SIZE, totalSize);
         const macroBuffer = await file.slice(offset, macroEnd).arrayBuffer();
@@ -899,9 +934,12 @@ async function streamFileToConnectionAsync(file, conn, fileId) {
             if (!conn.open) {
                 throw new Error('Connection closed during transfer');
             }
+            if (conn._cancelSendId === fileId) throw new TransferCancelled();
 
             if (conn.dataChannel && conn.dataChannel.bufferedAmount > 4 * 1024 * 1024) {
                 await waitForBufferDrain(conn.dataChannel, 1024 * 1024);
+                if (!conn.open) throw new Error('Connection closed during transfer');
+                if (conn._cancelSendId === fileId) throw new TransferCancelled();   // cancelled while waiting
             }
 
             const chunkEnd = Math.min(subOffset + CHUNK_SIZE, macroBuffer.byteLength);
@@ -966,18 +1004,19 @@ async function requestFileFromHost(fileId) {
         return;
     }
 
-    // Check 2: Already currently downloading or requested?
-    if (activeTransfers[fileId]) {
-        showToast('File is currently downloading!', '⏳');
+    // Check 2: Already downloading or requested? Then the busy button offers to cancel it.
+    if (activeTransfers[fileId] || pendingFileRequests.has(fileId)) {
+        const name = activeTransfers[fileId] ? activeTransfers[fileId].meta.name : ((peerCatalogFiles.find(f => f.id === fileId) || {}).name || 'this file');
+        const stop = await showPyShareConfirm({ title: 'Cancel download?', message: `Stop downloading “${name}”?`,
+            confirmText: 'Cancel download', cancelText: 'Keep downloading', isDanger: true });
+        if (stop) cancelIncoming(fileId);
         return;
-    }
-    if (pendingFileRequests.has(fileId)) {
-        return; // Ignore duplicate clicks
     }
 
     const target = peerCatalogFiles.find(f => f.id === fileId);
     if (!target) return;
 
+    cancelledIncoming.delete(fileId);   // asked for again: accept it this time
     pendingFileRequests.add(fileId);
     updateCatalogButtonState(fileId, 'pending');
 
@@ -1002,19 +1041,107 @@ async function requestFileFromHost(fileId) {
         showToast('Large file (>500MB). Keep browser tab active until complete.', 'ℹ️');
     }
 
-    showToast(`Requesting ${target.name}...`, '⏳');
-    activeConnections[0].send({
+    if (!pendingFileRequests.has(fileId)) return;   // cancelled while the save dialog was open
+    const conn = activeConnections[0];
+    showFloatingQueue();
+    renderQueueItem(fileId, target.name, target.size, 'download', 'Requesting…');
+    conn.send({
         type: 'request_file',
         id: fileId
     });
 
-    // Timeout safety: if host doesn't respond within 10s, restore button state
-    setTimeout(() => {
-        if (pendingFileRequests.has(fileId) && !activeTransfers[fileId]) {
-            pendingFileRequests.delete(fileId);
-            updateCatalogButtonState(fileId, 'idle');
+    // No answer within 10 s: give the button back. While the host is still sending this device another
+    // file, this request is simply waiting its turn, so keep waiting.
+    const checkAnswer = () => {
+        if (!pendingFileRequests.has(fileId) || activeTransfers[fileId]) return;
+        if (Object.values(activeTransfers).some(t => t.conn === conn)) {
+            setTimeout(checkAnswer, 10000);
+            return;
         }
-    }, 10000);
+        dropIncoming(fileId, 'error', 'No answer');
+        showToast(`The host didn't send ${target.name}. Try again.`, 'warning');
+    };
+    setTimeout(checkAnswer, 10000);
+}
+
+// --- CANCELLING TRANSFERS ---
+class TransferCancelled extends Error {}
+
+// Is fileId still being sent (or waiting to be sent) to any device, other than skipConn?
+function isSendingAnywhere(fileId, skipConn = null) {
+    return activeConnections.some(c => c !== skipConn && c._cancelSendId !== fileId
+        && (c._currentSendingId === fileId || (c._sendQueue || []).some(q => q.fileId === fileId)));
+}
+
+// Stop sending fileId: to one device (it cancelled) or to every device. True if anything was stopped.
+function stopOutgoing(fileId, onlyConn = null) {
+    let hit = false;
+    (onlyConn ? [onlyConn] : activeConnections).forEach(c => {
+        if (c._sendQueue && c._sendQueue.some(q => q.fileId === fileId)) {
+            c._sendQueue = c._sendQueue.filter(q => q.fileId !== fileId);
+            hit = true;
+        }
+        if (c._currentSendingId === fileId) {
+            c._cancelSendId = fileId;   // the send loop sees this and stops
+            hit = true;
+        }
+    });
+    return hit;
+}
+
+// Forget a file being received (or requested): partial data is dropped, a file being written to disk is discarded.
+function dropIncoming(id, state, text) {
+    const t = activeTransfers[id];
+    if (t) {
+        if (t.conn && t.conn._activeRxId === id) t.conn._activeRxId = null;
+        t.chunks = [];
+        t.writeBuffer = [];
+        delete activeTransfers[id];
+    }
+    const stream = activeFileStreams[id];
+    if (stream) {
+        delete activeFileStreams[id];
+        try { Promise.resolve(stream.abort()).catch(() => {}); } catch (e) {}
+    }
+    pendingFileRequests.delete(id);
+    updateCatalogButtonState(id, receivedFilesList.some(f => f.id === id) ? 'downloaded' : 'idle');
+    finishQueueItem(id, state, text);
+}
+
+function cancelIncoming(id, { quiet = false } = {}) {
+    const t = activeTransfers[id];
+    if (!t && !pendingFileRequests.has(id)) return false;
+    const conn = (t && t.conn) || activeConnections[0];
+    const name = t ? t.meta.name : ((peerCatalogFiles.find(f => f.id === id) || {}).name || 'file');
+    cancelledIncoming.add(id);
+    try { if (conn) conn.send({ type: 'file_cancel', id }); } catch (e) {}
+    dropIncoming(id, 'cancelled', 'Cancelled');
+    if (!quiet) showToast(`Cancelled: ${name}`, 'warning');
+    return true;
+}
+
+function cancelOutgoing(id, { quiet = false } = {}) {
+    if (!stopOutgoing(id)) return false;
+    activeConnections.forEach(c => { try { c.send({ type: 'file_cancel', id }); } catch (e) {} });
+    const nameEl = document.querySelector(`#q_${CSS.escape(id)} .queue-item-name`);
+    finishQueueItem(id, 'cancelled', 'Cancelled');
+    if (!quiet) showToast(`Cancelled: ${nameEl ? nameEl.title : 'file'}`, 'warning');
+    return true;
+}
+
+function cancelTransfer(id, direction, opts) {
+    const done = direction === 'upload' ? cancelOutgoing(id, opts) : cancelIncoming(id, opts);
+    if (!done) finishQueueItem(id, 'cancelled', 'Cancelled');   // already over: just tidy the row
+    return done;
+}
+
+function cancelAllTransfers() {
+    // Waiting files first, so stopping a running one doesn't start the next
+    const btns = [...document.querySelectorAll('#queueItemsList .queue-cancel-btn')];
+    const status = (b) => (document.getElementById('q_status_' + b.dataset.transferId) || {}).textContent || '';
+    btns.sort((a, b) => Number(!/^Waiting|^Requesting/.test(status(a))) - Number(!/^Waiting|^Requesting/.test(status(b))));
+    const n = btns.filter(b => cancelTransfer(b.dataset.transferId, b.dataset.direction, { quiet: true })).length;
+    if (n) showToast(`Cancelled ${n} transfer${n > 1 ? 's' : ''}`, 'warning');
 }
 
 // --- FLOATING QUEUE & PROGRESS UI ---
@@ -1023,36 +1150,47 @@ function showFloatingQueue() {
     if (drawer) drawer.style.display = 'flex';
 }
 
-function renderQueueItem(id, filename, totalSize, direction) {
+function renderQueueItem(id, filename, totalSize, direction, statusText = '') {
     lastSpeedLoaded = 0;
     lastSpeedCheck = Date.now();
     const list = document.getElementById('queueItemsList');
     if (!list) return;
 
-    // Reuse existing queue DOM element if present to avoid duplicate elements
+    // Reuse the row if it exists (a waiting file that now starts)
     let el = document.getElementById('q_' + id);
     if (!el) {
         el = document.createElement('div');
         el.id = 'q_' + id;
-        el.style.cssText = "background:var(--input-bg); border:1px solid var(--border-color); border-radius:10px; padding:8px 12px; display:flex; flex-direction:column; gap:6px;";
         list.appendChild(el);
     }
-    const safeId = escapeHtml(id);  // id may come from the remote peer
-    el.innerHTML = `
-        <div style="display:flex; justify-content:space-between; align-items:center; font-size:12px;">
-            <span style="font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:65%;" title="${escapeHtml(filename)}">${direction === 'upload' ? '↑' : '↓'} ${escapeHtml(filename)}</span>
-            <span id="q_status_${safeId}" style="color:var(--accent-cyan); font-family:monospace; font-size:11px;">0% • ${formatSize(totalSize)}</span>
-        </div>
-        <div style="height:6px; background:rgba(255,255,255,0.08); border-radius:99px; overflow:hidden;">
-            <div id="q_bar_${safeId}" style="height:100%; width:0%; background:linear-gradient(90deg, var(--accent-blue), var(--accent-cyan)); transition:width 0.15s ease; border-radius:99px;"></div>
-        </div>
-    `;
+    clearTimeout(el._removeTimer);
+    el.className = 'queue-item';
+    el.innerHTML = queueItemHtml({
+        name: filename,
+        arrow: direction === 'upload' ? '↑' : '↓',
+        status: statusText || `0% • ${formatSize(totalSize)}`,
+        ids: { status: 'q_status_' + id, bar: 'q_bar_' + id, cancel: 'q_cancel_' + id },
+        cancel: { action: 'cancelTransfer', data: { 'transfer-id': id, direction } },
+    });
+    updateCancelAll();
+}
+
+function updateCancelAll() {
+    setCancelAllVisible(!!document.querySelector('#queueItemsList .queue-cancel-btn'));
 }
 
 let lastQueueProgressUpdate = 0;
+let queueProgressTrail = null;
 function updateQueueProgress(id, current, total) {
-    if (current < total && Date.now() - lastQueueProgressUpdate < 100) return;
+    clearTimeout(queueProgressTrail);
+    if (current < total && Date.now() - lastQueueProgressUpdate < 100) {
+        // Throttled: still show this value if nothing newer comes (otherwise a paused transfer shows an old %)
+        queueProgressTrail = setTimeout(() => updateQueueProgress(id, current, total), 120);
+        return;
+    }
     lastQueueProgressUpdate = Date.now();
+    const row = document.getElementById('q_' + id);
+    if (!row || row.matches('.is-done, .is-cancelled, .is-error')) return;   // finished rows keep their final text
     const bar = document.getElementById('q_bar_' + id);
     const status = document.getElementById('q_status_' + id);
     const speedEl = document.getElementById('queueSpeed');
@@ -1076,30 +1214,33 @@ function updateQueueProgress(id, current, total) {
     }
 }
 
-function markQueueDone(id) {
-    const bar = document.getElementById('q_bar_' + id);
-    const status = document.getElementById('q_status_' + id);
-    if (bar) {
-        bar.style.width = '100%';
-        bar.style.background = 'var(--accent-green)';
-    }
-    if (status) status.innerText = 'Complete';
+// A row's final state ('done', 'cancelled', 'error'); it leaves the list a moment later
+function finishQueueItem(id, state, text) {
+    const el = document.getElementById('q_' + id);
+    if (!el) return;
+    setQueueItemState(el, state, text);
 
-    // Reset speed calculation for subsequent transfers
+    // Reset speed calculation for subsequent transfers (the speed shows 0 only when nothing else is running)
     lastSpeedLoaded = 0;
     lastSpeedCheck = Date.now();
     const speedEl = document.getElementById('queueSpeed');
-    if (speedEl) speedEl.innerText = '0 B/s';
+    if (speedEl && !document.querySelector('#queueItemsList .queue-cancel-btn')) speedEl.innerText = '0 B/s';
+    updateCancelAll();
 
-    setTimeout(() => {
-        const item = document.getElementById('q_' + id);
-        if (item) item.remove();
+    clearTimeout(el._removeTimer);
+    el._removeTimer = setTimeout(() => {
+        el.remove();
         const list = document.getElementById('queueItemsList');
         if (list && list.children.length === 0) {
             const drawer = document.getElementById('floatingQueue');
             if (drawer) drawer.style.display = 'none';
         }
-    }, 2500);
+        updateCancelAll();
+    }, state === 'done' ? 2500 : 3500);
+}
+
+function markQueueDone(id) {
+    finishQueueItem(id, 'done', 'Complete');
 }
 
 // --- FILE LIST RENDERING ---
@@ -1200,15 +1341,17 @@ const CATALOG_ICONS = {
     download: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
     spinner: '<svg class="dl-spin" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg>',
     done: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
+    // Shown over the ring/spinner on hover: a busy button cancels
+    cancel: '<span class="dl-cancel-x" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></span>',
 };
 
 function catalogButtonView(state, pct = 0) {
-    if (state === 'pending') return { cls: 'is-busy', html: CATALOG_ICONS.spinner, label: 'Requesting the file…', disabled: true };
+    if (state === 'pending') return { cls: 'is-busy', html: CATALOG_ICONS.spinner + CATALOG_ICONS.cancel, label: 'Requesting the file… Tap to cancel', disabled: false };
     if (state === 'downloading') {
         const p = Math.max(0, Math.min(100, Math.round(pct)));
         const ring = `<svg class="dl-ring" viewBox="0 0 36 36" aria-hidden="true"><circle class="dl-ring-track" cx="18" cy="18" r="15"/>`
             + `<circle class="dl-ring-fill" cx="18" cy="18" r="15" stroke-dasharray="${(p * 0.9425).toFixed(1)} 94.25"/></svg>`;
-        return { cls: 'is-busy is-progress', html: `${ring}<span class="dl-pct">${p}</span>`, label: `Downloading, ${p}%`, disabled: true };
+        return { cls: 'is-busy is-progress', html: `${ring}<span class="dl-pct">${p}</span>${CATALOG_ICONS.cancel}`, label: `Downloading, ${p}%. Tap to cancel`, disabled: false };
     }
     if (state === 'downloaded') return { cls: 'is-done', html: CATALOG_ICONS.done, label: 'Downloaded. Tap to download again', disabled: false };
     return { cls: 'is-primary', html: CATALOG_ICONS.download, label: 'Download', disabled: false };
@@ -1548,6 +1691,8 @@ registerActions({
     sendPickedFiles: (el) => sendFiles(el.files),
     preview: (el, e) => { e.preventDefault(); openPreviewBlobById(el.dataset.fileId); },
     requestFile: (el) => requestFileFromHost(el.dataset.fileId),
+    cancelTransfer: (el) => cancelTransfer(el.dataset.transferId, el.dataset.direction),
+    cancelAllTransfers: () => cancelAllTransfers(),
     closePreview: () => closePreview(),
 
 });
