@@ -32,6 +32,7 @@ what each one can do, and which files belong to it.
 | Receive files | ✅ saved to `Received_Files` | ✅ download from the PC's shared list | ✅ download in the browser |
 | Preview (images, video, text) | ✅ | ✅ | ✅ |
 | Upload queue (progress, minimize) | ✅ | ✅ | ✅ |
+| Cancel a transfer (✕ per file, "Cancel all") | ✅ uploads | ✅ uploads (downloads: the browser's own cancel) | ✅ sending and receiving; the other device is told. Tapping the download ring also cancels (asks first) |
 | Open folder in File Explorer | ✅ | ➖ (phone) | ➖ (browser) |
 
 ### Chat
