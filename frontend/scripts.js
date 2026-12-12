@@ -9,6 +9,7 @@ import { showToast } from './js/core/toast.js';
 import { applySavedTheme } from './js/core/theme.js';
 import { registerActions } from './js/core/actions.js';
 import { copyToClipboard, copyChatMessage, chatMessageHtml } from './js/core/chat.js';
+import { queueItemHtml, setQueueItemState, setCancelAllVisible } from './js/core/upload-queue.js';
 import { showPyShareConfirm, showPySharePrompt, showPyShareAlert, closeNavMenu, setHostNameDisplays } from './js/core/shell.js';
 
 let pcFiles = [];
@@ -204,6 +205,8 @@ async function extractFilesFromDataTransfer(dataTransfer) {
 
 
 // --- MULTI-FILE UPLOAD QUEUE WITH LIVE SPEED, ETA & CANCELLATION ---
+const isNarrowScreen = () => window.matchMedia('(max-width: 480px)').matches;
+
 class UploadQueueManager {
     constructor() {
         this.queue = [];
@@ -249,59 +252,40 @@ class UploadQueueManager {
     renderQueueItem(item) {
         const list = document.getElementById('queueItemsList');
         if (!list) return;
-
-        const displayName = item.file.webkitRelativePath || item.file.name;
         const el = document.createElement('div');
         el.id = item.id;
-        el.style.cssText = "background:var(--input-bg); border:1px solid var(--border-color); border-radius:8px; padding:6px 10px; display:flex; flex-direction:column; gap:4px;";
-        el.innerHTML = `
-            <div style="display:flex; justify-content:space-between; align-items:center; font-size:11px;">
-                <span style="font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:65%;" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
-                <div style="display:flex; align-items:center; gap:6px;">
-                    <span id="${item.id}_status" style="color:var(--text-sub); font-family:monospace; font-size:10px;">${formatSize(item.file.size)}</span>
-                    <button id="${item.id}_cancel" class="icon-btn" data-action="cancelUpload" data-upload-id="${escapeHtml(item.id)}" style="width:18px; height:18px; padding:0; border:none; background:transparent; color:var(--text-muted); cursor:pointer; display:inline-flex; align-items:center; justify-content:center;" title="Cancel Upload" aria-label="Cancel">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-                    </button>
-                </div>
-            </div>
-            <div style="height:4px; background:rgba(255,255,255,0.1); border-radius:99px; overflow:hidden;">
-                <div id="${item.id}_bar" style="height:100%; width:0%; background:var(--accent-blue); transition:width 0.15s ease;"></div>
-            </div>
-        `;
+        el.className = 'queue-item';
+        el.innerHTML = queueItemHtml({
+            name: item.file.webkitRelativePath || item.file.name,
+            status: formatSize(item.file.size),
+            ids: { status: `${item.id}_status`, bar: `${item.id}_bar`, cancel: `${item.id}_cancel` },
+            cancel: { action: 'cancelUpload', data: { 'upload-id': item.id } },
+        });
         list.appendChild(el);
     }
 
-    cancelItem(id) {
+    // Stop one file: a running upload is aborted (the server deletes the partial file), a waiting one
+    // never starts. Returns true when something was cancelled.
+    cancelItem(id, { quiet = false } = {}) {
         const item = this.queue.find(i => i.id === id);
-        if (!item) return;
-
-        if (item.status === 'uploading') {
-            if (item.xhr) {
-                try {
-                    item.xhr.abort();
-                } catch (e) {}
-            }
-            item.status = 'cancelled';
+        if (!item || (item.status !== 'uploading' && item.status !== 'pending')) return false;
+        const wasUploading = item.status === 'uploading';
+        item.status = 'cancelled';
+        if (wasUploading) {
             this.activeUploads = Math.max(0, this.activeUploads - 1);
-            const statusEl = document.getElementById(`${item.id}_status`);
-            if (statusEl) statusEl.innerText = 'Cancelled';
-            const cancelBtn = document.getElementById(`${item.id}_cancel`);
-            if (cancelBtn) cancelBtn.style.display = 'none';
-            const barEl = document.getElementById(`${item.id}_bar`);
-            if (barEl) {
-                barEl.style.width = '100%';
-                barEl.style.background = 'var(--accent-red, #ef4444)';
-            }
-            showToast(`Cancelled: ${item.file.name}`, 'warning');
-            this.processNext();
-        } else if (item.status === 'pending') {
-            item.status = 'cancelled';
-            const statusEl = document.getElementById(`${item.id}_status`);
-            if (statusEl) statusEl.innerText = 'Removed';
-            const cancelBtn = document.getElementById(`${item.id}_cancel`);
-            if (cancelBtn) cancelBtn.style.display = 'none';
-            this.processNext();
+            try { if (item.xhr) item.xhr.abort(); } catch (e) {}
         }
+        setQueueItemState(document.getElementById(item.id), 'cancelled', 'Cancelled');
+        if (!quiet) showToast(`Cancelled: ${item.file.name}`, 'warning');
+        this.processNext();
+        return true;
+    }
+
+    // "Cancel all": waiting files first, so stopping a running one doesn't start the next
+    cancelAll() {
+        const order = [...this.queue.filter(i => i.status === 'pending'), ...this.queue.filter(i => i.status === 'uploading')];
+        const n = order.filter(i => this.cancelItem(i.id, { quiet: true })).length;
+        if (n) showToast(`Cancelled ${n} upload${n > 1 ? 's' : ''}`, 'warning');
     }
 
     processNext() {
@@ -315,16 +299,24 @@ class UploadQueueManager {
         const pendingCount = this.queue.filter(i => i.status === 'pending').length;
         const totalRemaining = activeCount + pendingCount;
 
+        setCancelAllVisible(totalRemaining > 0);
         const statusEl = document.getElementById('queueOverallStatus');
         if (statusEl) {
             if (totalRemaining > 0) {
                 this.updateOverall();
             } else if (this.queue.length > 0) {
-                const overallBar = document.getElementById('queueOverallBar');
-                if (overallBar) overallBar.style.width = '100%';
                 const done = this.queue.filter(i => i.status === 'done').length;
                 const failed = this.queue.filter(i => i.status === 'error').length;
-                statusEl.innerText = failed ? `${done} sent, ${failed} failed` : 'All uploads complete!';
+                const cancelled = this.queue.filter(i => i.status === 'cancelled').length;
+                const overallBar = document.getElementById('queueOverallBar');
+                if (overallBar) overallBar.style.width = done ? '100%' : '0%';
+                if (!done && !failed) {
+                    statusEl.innerText = cancelled > 1 ? 'Uploads cancelled' : 'Upload cancelled';
+                } else if (failed || cancelled) {
+                    statusEl.innerText = [`${done} sent`, failed && `${failed} failed`, cancelled && `${cancelled} cancelled`].filter(Boolean).join(', ');
+                } else {
+                    statusEl.innerText = 'All uploads complete!';
+                }
                 const speedDoneEl = document.getElementById('queueSpeed');
                 if (speedDoneEl) speedDoneEl.innerText = '';  // don't leave "calculating..." on a finished batch
                 // One summary toast per batch (per-file "Saved" toasts used to pile up)
@@ -371,7 +363,8 @@ class UploadQueueManager {
         const speedEl = document.getElementById('queueSpeed');
         if (speedEl) speedEl.innerText = this.speed > 0 ? `${formatSize(this.speed)}/s` : 'Starting…';
         const statusEl = document.getElementById('queueOverallStatus');
-        if (statusEl) statusEl.innerText = `Uploading ${remaining} file${remaining > 1 ? 's' : ''} • ${pct}%`;
+        // On a phone the header also holds Cancel all + speed: keep the % visible
+        if (statusEl) statusEl.innerText = isNarrowScreen() ? `Uploading • ${pct}%` : `Uploading ${remaining} file${remaining > 1 ? 's' : ''} • ${pct}%`;
     }
 
     // Tell the server what this batch holds, so the Host shows one bar for all of it
@@ -384,9 +377,9 @@ class UploadQueueManager {
         this.activeUploads++;
         item.status = 'uploading';
 
+        const rowEl = document.getElementById(item.id);
         const statusEl = document.getElementById(`${item.id}_status`);
         const barEl = document.getElementById(`${item.id}_bar`);
-        const cancelBtn = document.getElementById(`${item.id}_cancel`);
 
         const xhr = new XMLHttpRequest();
         item.xhr = xhr;
@@ -428,7 +421,8 @@ class UploadQueueManager {
                 const speedText = smoothedSpeed > 0 ? `${formatSize(smoothedSpeed)}/s` : 'calculating...';
                 const etaText = etaSec > 0 ? ` • ${formatEta(etaSec)} left` : '';
 
-                if (statusEl) statusEl.innerText = `${pct}% • ${speedText}${etaText}`;
+                // Phones: the header already shows the speed, so a row shows % and time left
+                if (statusEl) statusEl.innerText = isNarrowScreen() ? `${pct}%${etaText}` : `${pct}% • ${speedText}${etaText}`;
                 item.loaded = e.loaded;
                 this.updateOverall();
             }
@@ -437,19 +431,14 @@ class UploadQueueManager {
         xhr.onload = () => {
             if (item.status === 'cancelled') return;
             this.activeUploads = Math.max(0, this.activeUploads - 1);
-            if (cancelBtn) cancelBtn.style.display = 'none';
 
             if (xhr.status === 200) {
                 item.status = 'done';
-                if (barEl) {
-                    barEl.style.width = '100%';
-                    barEl.style.background = 'var(--accent-green)';
-                }
-                if (statusEl) statusEl.innerText = 'Done';
+                setQueueItemState(rowEl, 'done', 'Done');
                 if (navigator.vibrate) navigator.vibrate(50);
             } else {
                 item.status = 'error';
-                if (statusEl) statusEl.innerText = 'Failed';
+                setQueueItemState(rowEl, 'error', 'Failed');
                 if (navigator.vibrate) navigator.vibrate([80, 50, 80]);
                 showToast(`Failed: ${item.file.name}`, 'error');
             }
@@ -460,15 +449,10 @@ class UploadQueueManager {
         xhr.onerror = () => {
             if (item.status === 'cancelled') return;
             this.activeUploads = Math.max(0, this.activeUploads - 1);
-            if (cancelBtn) cancelBtn.style.display = 'none';
             item.status = 'error';
-            if (statusEl) statusEl.innerText = 'Network Error';
+            setQueueItemState(rowEl, 'error', 'Network error');
             showToast(`Upload error: ${item.file.name}`, 'error');
             this.processNext();
-        };
-
-        xhr.onabort = () => {
-            if (cancelBtn) cancelBtn.style.display = 'none';
         };
 
         xhr.send(item.file);
@@ -1202,6 +1186,7 @@ registerActions({
     openPreview: (el, e) => { e.preventDefault(); openPreview(el.dataset.name, el.dataset.category, Number(el.dataset.size) || 0); },
     deleteFile: (el) => deleteFile(el.dataset.name, el.dataset.folder),
     cancelUpload: (el) => uploadManager.cancelItem(el.dataset.uploadId),
+    cancelAllTransfers: () => uploadManager.cancelAll(),
     closePreview: () => closePreview(),
     seekMedia: (el) => adjustMediaSeek(Number(el.dataset.seconds) || 0),
     setPlaybackRate: (el) => setMediaPlaybackRate(el.value),
