@@ -1732,6 +1732,97 @@ class TestPyShareAllFeatures(unittest.TestCase):
             conn.close()
         print("  [PASS] Step 6.1: Refused requests always get their answer (no connection resets)")
 
+    def test_38_web_has_the_same_quick_chat_as_the_app(self):
+        """The web (P2P) page has the app's Quick Chat instead of the old single shared-clipboard text:
+        same chat sheet, message markup from one shared module, entry points hidden until a room is open."""
+        read = lambda *parts: open(os.path.join(main.ASSET_DIR, *parts), encoding="utf-8").read()
+        page, p2p, scripts, chat = read("index.html"), read("p2p.js"), read("scripts.js"), read("js", "core", "chat.js")
+
+        # Chat sheet like the app's, no leftovers of the shared clipboard
+        for needle in ('class="modal-backdrop chat-sheet"', 'id="clipboardChatList"', 'id="chatMessageCount"',
+                       'data-submit="sendChat"', 'id="clipboardInput"'):
+            self.assertIn(needle, page)
+        for gone in ("Shared Clipboard", "clipboardCurrent", "openClipboard", "sendClipboard"):
+            self.assertNotIn(gone, page)
+        for gone in ("renderClipboardText", "sendClipboardP2P", "legacyCopy("):
+            self.assertNotIn(gone, p2p)
+
+        # Navbar button + menu item, both hidden until a room is open, both carry the unread badge
+        entries = re.findall(r'<button[^>]*data-chat-entry[^>]*>', page)
+        self.assertEqual(len(entries), 2, "expected the navbar chat button and the menu item")
+        for tag in entries:
+            self.assertIn(" hidden", tag)
+            self.assertIn('data-action="toggleChat"', tag)
+        self.assertEqual(page.count("data-chat-badge"), 2)
+
+        # One message renderer / copy helper for both the app and the web
+        for name in ("copyToClipboard", "copyChatMessage", "chatMessageHtml"):
+            self.assertIn(f"export function {name}", chat)
+            self.assertNotRegex(scripts, r"\bfunction " + name + r"\b")
+            self.assertNotRegex(p2p, r"\bfunction " + name + r"\b")
+        self.assertIn("./js/core/chat.js", p2p)
+        self.assertIn("./js/core/chat.js", scripts)
+
+        # Older versions sent 'clipboard' messages: still shown, as chat
+        self.assertIn("msg.type === 'chat' || msg.type === 'clipboard'", p2p)
+        # Offline/installed app gets the module too
+        self.assertIn("'/js/core/chat.js'", read("sw.js"))
+        print("  [PASS] Step 6.2: Web P2P page has the app's Quick Chat (shared module, hidden until a room opens)")
+
+    def test_39_cancelled_upload_leaves_the_batch(self):
+        """A phone cancels one file of a batch: the Host's combined bar counts only the files still coming,
+        so it can reach 100% for the rest."""
+        saved = (dict(main.upload_status), dict(main.upload_batches))
+        main.upload_status.clear()
+        main.upload_batches.clear()
+        try:
+            ip = "192.168.1.106"
+            a = main.start_upload(ip, "a.mp4", 100_000_000, "b2", 3, 300_000_000)
+            b = main.start_upload(ip, "b.mp4", 100_000_000, "b2", 3, 300_000_000)
+            main.update_upload(a, 40_000_000)
+            main.finish_upload(a, ok=False)          # cancelled on the phone
+            main.finish_upload(a, ok=False)          # idempotent: not subtracted twice
+            snap = main.upload_snapshot()
+            self.assertEqual((snap["files"], snap["total"], snap["received"]), (2, 200_000_000, 0))
+            main.finish_upload(b, ok=True)
+            c = main.start_upload(ip, "c.mp4", 100_000_000, "b2", 2, 200_000_000)   # the phone's view agrees
+            main.finish_upload(c, ok=True)
+            snap = main.upload_snapshot()
+            self.assertEqual((snap["active"], snap["done"], snap["files"]), (0, 2, 2))
+            self.assertEqual(snap["received"], snap["total"])
+        finally:
+            main.upload_status.clear()
+            main.upload_batches.clear()
+            main.upload_status.update(saved[0])
+            main.upload_batches.update(saved[1])
+        print("  [PASS] Step 6.3: A cancelled upload leaves the Host's batch totals")
+
+    def test_40_every_transfer_can_be_cancelled(self):
+        """Every page with a transfer queue has 'Cancel all' and per-file Cancel buttons wired up; the web
+        version tells the other device when a transfer is cancelled."""
+        read = lambda *parts: open(os.path.join(main.ASSET_DIR, *parts), encoding="utf-8").read()
+        core, scripts, p2p = read("js", "core", "upload-queue.js"), read("scripts.js"), read("p2p.js")
+        for page in ("host.html", "client.html", "index.html"):
+            html = read(page)
+            self.assertIn('id="queueCancelAllBtn"', html, page)
+            self.assertIn('data-action="cancelAllTransfers"', html, page)
+        # One queue row (with its Cancel button) for the app and the web
+        self.assertIn("export function queueItemHtml", core)
+        self.assertIn('class="queue-cancel-btn"', core)
+        for js, row_action in ((scripts, "cancelUpload"), (p2p, "cancelTransfer")):
+            self.assertIn("queueItemHtml(", js)
+            self.assertRegex(js, r"\bcancelAllTransfers\s*:")
+            self.assertRegex(js, r"\b" + row_action + r"\s*:")
+            self.assertIn(f"action: '{row_action}'", js)
+        # App: the summary knows about cancelled files (it used to say "All uploads complete!")
+        self.assertIn("Upload cancelled", scripts)
+        # Web: both directions are cancelled on both devices, and late data for a cancelled file is ignored
+        self.assertIn("type: 'file_cancel'", p2p)
+        self.assertIn("msg.type === 'file_cancel'", p2p)
+        self.assertIn("cancelledIncoming.has(msg.id)", p2p)
+        self.assertNotIn("File is currently downloading", p2p)
+        print("  [PASS] Step 6.4: Uploads and downloads can be cancelled on every page")
+
 
 if __name__ == "__main__":
     suite = unittest.TestLoader().loadTestsFromTestCase(TestPyShareAllFeatures)

@@ -9,6 +9,8 @@ import { getSmartIcon } from './js/core/icons.js';
 import { showToast } from './js/core/toast.js';
 import { applySavedTheme } from './js/core/theme.js';
 import { registerActions } from './js/core/actions.js';
+import { copyToClipboard, copyChatMessage, chatMessageHtml } from './js/core/chat.js';
+import { queueItemHtml, setQueueItemState, setCancelAllVisible } from './js/core/upload-queue.js';
 import { showPyShareConfirm, showPySharePrompt, closeNavMenu } from './js/core/shell.js';
 
 applySavedTheme();
@@ -25,6 +27,7 @@ let activeTransfers = {}; // fileId -> state
 let activeFileStreams = {}; // fileId -> FileSystemWritableFileStream
 let peerCatalogFiles = [];
 let pendingFileRequests = new Set(); // fileId Set to prevent duplicate requests
+let cancelledIncoming = new Set(); // ids this device cancelled: their late data is ignored
 let lastSpeedCheck = Date.now();
 let lastSpeedLoaded = 0;
 
@@ -94,6 +97,8 @@ function startHostMode() {
 
     document.getElementById('screenLanding').style.display = 'none';
     document.getElementById('screenHost').style.display = 'flex';
+    resetChat();
+    setChatEntryVisible(true);
     document.getElementById('hostPinDisplay').innerText = currentPin;
     generateHostQR(currentPin);
     updateConnectionStatus('Ready! Waiting for device to scan...', 'blue');
@@ -206,14 +211,10 @@ function copyShareLink() {
     const linkEl = document.getElementById('hostShareLink');
     const url = linkEl ? linkEl.dataset.url : (window.location.origin + window.location.pathname + '?room=' + currentPin);
     if (!url) return;
-    // navigator.clipboard only exists on secure origins; on http://192.168.x.x use the fallback
-    if (navigator.clipboard && window.isSecureContext) {
-        navigator.clipboard.writeText(url).then(() => {
-            showToast('Share link copied to clipboard!', 'copy');
-        }, () => legacyCopy(url));
-    } else {
-        legacyCopy(url);
-    }
+    copyToClipboard(url).then((ok) => {
+        if (ok) showToast('Share link copied to clipboard!', 'copy');
+        else showToast('Could not copy. Share the room PIN instead.', 'error');
+    });
 }
 
 // Start as Mobile Client (Join Mode)
@@ -233,26 +234,133 @@ function connectToHost(pin) {
     document.getElementById('screenKeypad').style.display = 'none';
     document.getElementById('screenClient').style.display = 'flex';
     updateClientStatus('Connecting to peer...', 'yellow');
+    joinPin = pin;
+    resetChat();
+    setChatEntryVisible(true);
+    showJoinState('connecting');
 
     const targetPeerId = 'pyshare-v4-' + pin;
-    
-    try {
-        peer = new Peer(PEER_CONFIG);
 
-        peer.on('open', () => {
-            const conn = peer.connect(targetPeerId, {
+    try {
+        const thisPeer = new Peer(PEER_CONFIG);
+        peer = thisPeer;
+
+        thisPeer.on('open', () => {
+            if (peer !== thisPeer) return;   // left or retried meanwhile
+            const conn = thisPeer.connect(targetPeerId, {
                 reliable: true
             });
+            joinConn = conn;
             setupConnectionHandlers(conn);
         });
 
-        peer.on('error', (err) => {
+        thisPeer.on('error', (err) => {
+            if (peer !== thisPeer) return;
             updateClientStatus('Connection failed. Check PIN.', 'red');
-            showToast(`Connection failed: ${err.type}`, 'error');
+            leaveRoom();
+            showJoinState('failed', joinErrorText(err));
         });
+
+        // No answer at all (e.g. the room's device is offline): don't spin forever
+        joinTimers.push(setTimeout(() => {
+            if (peer !== thisPeer || joinState !== 'connecting') return;
+            updateClientStatus('Connection failed. Check PIN.', 'red');
+            leaveRoom();
+            showJoinState('failed', `No answer from room ${pin}. Check the PIN, and that the host still has the room open.`);
+        }, 15000));
     } catch (e) {
-        showToast('WebRTC connection error', 'error');
+        showJoinState('failed', "This browser can't make direct connections. Try Chrome, Edge or Safari.");
     }
+}
+
+// --- JOINING A ROOM: full-screen status card on the guest device ---
+// The top status pill was easy to miss; this card says what is happening and what to do next.
+let joinPin = '';
+let joinConn = null;
+let joinState = '';
+let joinTimers = [];
+
+const JOIN_ICONS = {
+    link: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
+    wait: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>',
+    stop: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+    unplug: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 5l-3 3"/><path d="M5 19l3-3"/><path d="M12 6l6 6-2.5 2.5a4.24 4.24 0 0 1-6 0 4.24 4.24 0 0 1 0-6z"/><path d="M12 18l-6-6 2.5-2.5"/><line x1="2" y1="2" x2="22" y2="22"/></svg>',
+};
+
+function joinErrorText(err) {
+    const type = err && err.type;
+    if (type === 'peer-unavailable') return `There's no room with PIN ${joinPin} right now. Check the PIN, and that the host still has the room open.`;
+    if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed') return 'Could not reach the connection service. Check your internet connection and try again.';
+    if (type === 'browser-incompatible') return "This browser can't make direct connections. Try Chrome, Edge or Safari.";
+    return `Couldn't connect to room ${joinPin}. Try again in a moment.`;
+}
+
+function clearJoinTimers() {
+    joinTimers.forEach(clearTimeout);
+    joinTimers = [];
+}
+
+function showJoinState(state, detail = '') {
+    const overlay = document.getElementById('joinOverlay');
+    if (!overlay) return;
+    joinState = state;
+    const views = {
+        connecting: { icon: 'link', title: `Connecting to room ${joinPin}…`, text: 'Looking for the host device. Keep this page open.', secondary: ['Cancel', 'joinCancel'] },
+        waiting: { icon: 'wait', title: 'Waiting for the host to accept',
+            text: detail || `The host sees “${deviceDisplayName()}” and needs to tap Allow.`, secondary: ['Cancel', 'joinCancel'] },
+        declined: { icon: 'stop', title: 'The host declined', text: 'Ask them to try again, or join a different room.',
+            primary: ['Try again', 'joinRetry'], secondary: ['Enter another PIN', 'joinNewPin'] },
+        failed: { icon: 'stop', title: `Couldn't reach room ${joinPin}`, text: detail || 'Check the PIN, and that the host still has the room open.',
+            primary: ['Try again', 'joinRetry'], secondary: ['Enter another PIN', 'joinNewPin'] },
+        disconnected: { icon: 'unplug', title: 'The host disconnected', text: 'Files you already received are still on this page.',
+            primary: ['Back to start', 'joinBackToStart'], secondary: ['Stay here', 'joinStay'] },
+    };
+    const view = views[state];
+    overlay.querySelector('.join-card').dataset.state = state;
+    document.getElementById('joinIcon').innerHTML = JOIN_ICONS[view.icon];
+    document.getElementById('joinTitle').textContent = view.title;
+    document.getElementById('joinText').textContent = view.text;
+    document.getElementById('joinPinChip').textContent = joinPin || '----';
+    document.getElementById('joinNameChip').textContent = deviceDisplayName();
+    const primary = document.getElementById('joinPrimaryBtn');
+    const secondary = document.getElementById('joinSecondaryBtn');
+    primary.hidden = !view.primary;
+    if (view.primary) [primary.textContent, primary.dataset.action] = view.primary;
+    [secondary.textContent, secondary.dataset.action] = view.secondary;
+    const wasHidden = overlay.hidden;
+    overlay.hidden = false;
+    if (wasHidden || view.primary) (view.primary ? primary : secondary).focus({ preventScroll: true });
+}
+
+function hideJoinOverlay() {
+    clearJoinTimers();
+    joinState = '';
+    const overlay = document.getElementById('joinOverlay');
+    if (overlay) overlay.hidden = true;
+}
+
+// Close the connection on purpose (Cancel, Try again, ...) without the "disconnected" handling kicking in
+function leaveRoom() {
+    clearJoinTimers();
+    if (joinConn) {
+        joinConn._leaving = true;
+        try { joinConn.close(); } catch (e) {}
+    }
+    joinConn = null;
+    const oldPeer = peer;
+    peer = null;
+    if (oldPeer) { try { oldPeer.destroy(); } catch (e) {} }
+    activeConnections = [];
+}
+
+function showKeypadAgain() {
+    hideJoinOverlay();
+    setChatEntryVisible(false);
+    document.getElementById('screenClient').style.display = 'none';
+    document.getElementById('screenKeypad').style.display = 'flex';
+    keypadClear();
+    // A scanned link (?room=1234) must not auto-join again on reload
+    if (new URLSearchParams(location.search).has('room')) history.replaceState(null, '', location.pathname);
 }
 
 // --- ROOM ACCESS APPROVAL ---
@@ -334,6 +442,8 @@ function askHostToApprove(conn, deviceLabel) {
             document.getElementById('hostConnectedBadge').style.display = 'flex';
             showToast('Peer connected! Ready to transfer.', 'success');
             syncSharedFilesToPeer(conn);  // Send the current shared-files catalog
+            sendChatHistory(conn);        // ...and the chat so far
+            renderChat();
         } else {
             try { conn.send({ type: 'join_declined' }); } catch (e) {}
             setTimeout(() => { try { conn.close(); } catch (e) {} }, 400);
@@ -344,9 +454,12 @@ function askHostToApprove(conn, deviceLabel) {
 
 function markJoinedHost(conn, hostName) {
     conn._approved = true;
+    if (hostName) conn._peerName = hostName;
     if (!activeConnections.includes(conn)) activeConnections.push(conn);
     updateClientStatus(`Connected to ${hostName || 'Host'}!`, 'green');
-    showToast('Connected! Ready to transfer.', 'success');
+    hideJoinOverlay();
+    renderChat();
+    showToast(hostName ? `Connected to ${hostName}` : 'Connected! Ready to transfer.', 'success');
 }
 
 // Setup DataChannel Event Handlers
@@ -361,6 +474,14 @@ function setupConnectionHandlers(conn) {
         } else {
             updateClientStatus('Waiting for Host to accept...', 'yellow');
             try { conn.send({ type: 'join_request', device: describeThisDevice(), name: getDeviceName() }); } catch (e) {}
+            if (conn === joinConn) {
+                showJoinState('waiting');
+                joinTimers.push(setTimeout(() => {
+                    if (joinState === 'waiting' && conn === joinConn) {
+                        showJoinState('waiting', 'Still waiting… The host may have PyShare in the background. Ask them to check their screen and tap Allow.');
+                    }
+                }, 20000));
+            }
         }
     });
 
@@ -380,7 +501,8 @@ function setupConnectionHandlers(conn) {
             if (data && data.type === 'join_declined') {
                 conn._declined = true;
                 updateClientStatus('Host declined the connection', 'red');
-                showToast('The host declined your request', 'error');
+                clearJoinTimers();
+                showJoinState('declined');
                 return;
             }
             // 'join_accepted', or any data from a host on an older version, means we're in.
@@ -394,9 +516,12 @@ function setupConnectionHandlers(conn) {
         clearTimeout(conn._approvalTimer);
         const wasApproved = conn._approved;
         activeConnections = activeConnections.filter(c => c !== conn);
+        const waiting = (conn._sendQueue || []).map(q => q.fileId);
         if (conn._sendQueue) conn._sendQueue = [];
         conn._isSending = false;
         conn._currentSendingId = null;
+        waiting.forEach(id => { if (!isSendingAnywhere(id)) finishQueueItem(id, 'error', 'Disconnected'); });
+        Object.keys(activeTransfers).forEach(id => { if (activeTransfers[id].conn === conn) dropIncoming(id, 'error', 'Disconnected'); });
 
         if (isHost) {
             if (activeConnections.length === 0) {
@@ -405,11 +530,15 @@ function setupConnectionHandlers(conn) {
             }
             if (wasApproved) showToast('Peer disconnected', 'warning');
         } else {
-            if (!conn._declined) {
+            if (!conn._declined && !conn._leaving) {
                 updateClientStatus('Disconnected from Host', 'red');
-                showToast('Disconnected from Host', 'warning');
+                if (conn === joinConn) {
+                    clearJoinTimers();
+                    // Joined then lost the host, or the host closed the connection before answering
+                    showJoinState(wasApproved ? 'disconnected' : 'failed', wasApproved ? '' : 'The host closed the connection before accepting. Try again, or ask them for a new PIN.');
+                }
             }
-            pendingFileRequests.clear();
+            [...pendingFileRequests].forEach(id => dropIncoming(id, 'error', 'Disconnected'));
         }
     });
 
@@ -466,8 +595,13 @@ async function handleIncomingData(msg, conn) {
     // 1. File Metadata Arrival
     if (msg.type === 'file_start') {
         if (activeTransfers[msg.id]) return;
+        if (cancelledIncoming.has(msg.id)) {   // cancelled here before it started: skip it and its chunks
+            conn._activeRxId = null;
+            return;
+        }
         conn._activeRxId = msg.id;
         activeTransfers[msg.id] = {
+            conn,
             meta: msg,
             chunks: [],
             writeBuffer: [],
@@ -553,9 +687,23 @@ async function handleIncomingData(msg, conn) {
 
             showToast(`Saved: ${fileRecord.name}`, 'save');
         } catch (err) {
-            delete activeTransfers[msg.id];
-            updateCatalogButtonState(msg.id, 'idle');
+            dropIncoming(msg.id, 'error', 'Failed');
             showToast('Memory limit reached. For large multi-GB transfers, use PyShare Desktop App.', 'warning');
+        }
+    }
+
+    // 3b. The other device cancelled a transfer between us (either direction)
+    else if (msg.type === 'file_cancel') {
+        const id = String(msg.id || '').slice(0, 64);
+        const who = conn._peerName || (isHost ? 'The other device' : 'The host');
+        const incoming = activeTransfers[id];
+        if ((incoming && incoming.conn === conn) || (!incoming && pendingFileRequests.has(id))) {
+            const name = incoming ? incoming.meta.name : ((peerCatalogFiles.find(f => f.id === id) || {}).name || 'File');
+            dropIncoming(id, 'cancelled', 'Cancelled by sender');
+            showToast(`${who} cancelled ${name}`, 'warning');
+        } else if (stopOutgoing(id, conn)) {
+            if (!isSendingAnywhere(id)) finishQueueItem(id, 'cancelled', 'Cancelled by receiver');
+            showToast(`${who} cancelled the download`, 'warning');
         }
     }
 
@@ -577,10 +725,13 @@ async function handleIncomingData(msg, conn) {
         }
     }
 
-    // 6. Universal Shared Clipboard
-    else if (msg.type === 'clipboard') {
-        renderClipboardText(msg.text);
-        showToast('Clipboard updated by peer!', 'copy');
+    // 6. Quick Chat (older versions sent a single shared-clipboard text: shown as a message)
+    else if (msg.type === 'chat' || msg.type === 'clipboard') {
+        receiveChatMessage(msg, conn);
+    }
+    else if (msg.type === 'chat_history' && !isHost) {
+        (Array.isArray(msg.messages) ? msg.messages.slice(-MAX_CHAT_MESSAGES) : []).forEach(m => addChatMessage(normalizeChat(m, conn)));
+        renderChat();
     }
 }
 
@@ -705,6 +856,10 @@ function queueFileSend(file, conn, fileId) {
         return;
     }
     conn._sendQueue.push({ file, fileId });
+    if (!document.getElementById('q_' + fileId)) {
+        showFloatingQueue();
+        renderQueueItem(fileId, file.name, file.size, 'upload', `Waiting • ${formatSize(file.size)}`);
+    }
     processSendQueue(conn);
 }
 
@@ -719,9 +874,13 @@ async function processSendQueue(conn) {
     try {
         await streamFileToConnectionAsync(file, conn, fileId);
     } catch (err) {
-        console.error('P2P send error:', err);
-        showToast(`Transfer interrupted: ${file.name}`, 'error');
+        if (!(err instanceof TransferCancelled)) {
+            console.error('P2P send error:', err);
+            showToast(`Transfer interrupted: ${file.name}`, 'error');
+            if (!isSendingAnywhere(fileId, conn)) finishQueueItem(fileId, 'error', 'Interrupted');
+        }
     } finally {
+        if (conn._cancelSendId === fileId) conn._cancelSendId = null;
         conn._currentSendingId = null;
         conn._isSending = false;
         // Process next queued file sequentially
@@ -735,6 +894,7 @@ async function streamFileToConnectionAsync(file, conn, fileId) {
     const category = getCategory(ext);
 
     if (!conn.open) return;
+    if (conn._cancelSendId === fileId) throw new TransferCancelled();
 
     conn.send({
         type: 'file_start',
@@ -764,6 +924,7 @@ async function streamFileToConnectionAsync(file, conn, fileId) {
         if (!conn.open) {
             throw new Error('Connection closed during transfer');
         }
+        if (conn._cancelSendId === fileId) throw new TransferCancelled();
 
         const macroEnd = Math.min(offset + MACRO_READ_SIZE, totalSize);
         const macroBuffer = await file.slice(offset, macroEnd).arrayBuffer();
@@ -773,9 +934,12 @@ async function streamFileToConnectionAsync(file, conn, fileId) {
             if (!conn.open) {
                 throw new Error('Connection closed during transfer');
             }
+            if (conn._cancelSendId === fileId) throw new TransferCancelled();
 
             if (conn.dataChannel && conn.dataChannel.bufferedAmount > 4 * 1024 * 1024) {
                 await waitForBufferDrain(conn.dataChannel, 1024 * 1024);
+                if (!conn.open) throw new Error('Connection closed during transfer');
+                if (conn._cancelSendId === fileId) throw new TransferCancelled();   // cancelled while waiting
             }
 
             const chunkEnd = Math.min(subOffset + CHUNK_SIZE, macroBuffer.byteLength);
@@ -840,18 +1004,19 @@ async function requestFileFromHost(fileId) {
         return;
     }
 
-    // Check 2: Already currently downloading or requested?
-    if (activeTransfers[fileId]) {
-        showToast('File is currently downloading!', '⏳');
+    // Check 2: Already downloading or requested? Then the busy button offers to cancel it.
+    if (activeTransfers[fileId] || pendingFileRequests.has(fileId)) {
+        const name = activeTransfers[fileId] ? activeTransfers[fileId].meta.name : ((peerCatalogFiles.find(f => f.id === fileId) || {}).name || 'this file');
+        const stop = await showPyShareConfirm({ title: 'Cancel download?', message: `Stop downloading “${name}”?`,
+            confirmText: 'Cancel download', cancelText: 'Keep downloading', isDanger: true });
+        if (stop) cancelIncoming(fileId);
         return;
-    }
-    if (pendingFileRequests.has(fileId)) {
-        return; // Ignore duplicate clicks
     }
 
     const target = peerCatalogFiles.find(f => f.id === fileId);
     if (!target) return;
 
+    cancelledIncoming.delete(fileId);   // asked for again: accept it this time
     pendingFileRequests.add(fileId);
     updateCatalogButtonState(fileId, 'pending');
 
@@ -876,19 +1041,107 @@ async function requestFileFromHost(fileId) {
         showToast('Large file (>500MB). Keep browser tab active until complete.', 'ℹ️');
     }
 
-    showToast(`Requesting ${target.name}...`, '⏳');
-    activeConnections[0].send({
+    if (!pendingFileRequests.has(fileId)) return;   // cancelled while the save dialog was open
+    const conn = activeConnections[0];
+    showFloatingQueue();
+    renderQueueItem(fileId, target.name, target.size, 'download', 'Requesting…');
+    conn.send({
         type: 'request_file',
         id: fileId
     });
 
-    // Timeout safety: if host doesn't respond within 10s, restore button state
-    setTimeout(() => {
-        if (pendingFileRequests.has(fileId) && !activeTransfers[fileId]) {
-            pendingFileRequests.delete(fileId);
-            updateCatalogButtonState(fileId, 'idle');
+    // No answer within 10 s: give the button back. While the host is still sending this device another
+    // file, this request is simply waiting its turn, so keep waiting.
+    const checkAnswer = () => {
+        if (!pendingFileRequests.has(fileId) || activeTransfers[fileId]) return;
+        if (Object.values(activeTransfers).some(t => t.conn === conn)) {
+            setTimeout(checkAnswer, 10000);
+            return;
         }
-    }, 10000);
+        dropIncoming(fileId, 'error', 'No answer');
+        showToast(`The host didn't send ${target.name}. Try again.`, 'warning');
+    };
+    setTimeout(checkAnswer, 10000);
+}
+
+// --- CANCELLING TRANSFERS ---
+class TransferCancelled extends Error {}
+
+// Is fileId still being sent (or waiting to be sent) to any device, other than skipConn?
+function isSendingAnywhere(fileId, skipConn = null) {
+    return activeConnections.some(c => c !== skipConn && c._cancelSendId !== fileId
+        && (c._currentSendingId === fileId || (c._sendQueue || []).some(q => q.fileId === fileId)));
+}
+
+// Stop sending fileId: to one device (it cancelled) or to every device. True if anything was stopped.
+function stopOutgoing(fileId, onlyConn = null) {
+    let hit = false;
+    (onlyConn ? [onlyConn] : activeConnections).forEach(c => {
+        if (c._sendQueue && c._sendQueue.some(q => q.fileId === fileId)) {
+            c._sendQueue = c._sendQueue.filter(q => q.fileId !== fileId);
+            hit = true;
+        }
+        if (c._currentSendingId === fileId) {
+            c._cancelSendId = fileId;   // the send loop sees this and stops
+            hit = true;
+        }
+    });
+    return hit;
+}
+
+// Forget a file being received (or requested): partial data is dropped, a file being written to disk is discarded.
+function dropIncoming(id, state, text) {
+    const t = activeTransfers[id];
+    if (t) {
+        if (t.conn && t.conn._activeRxId === id) t.conn._activeRxId = null;
+        t.chunks = [];
+        t.writeBuffer = [];
+        delete activeTransfers[id];
+    }
+    const stream = activeFileStreams[id];
+    if (stream) {
+        delete activeFileStreams[id];
+        try { Promise.resolve(stream.abort()).catch(() => {}); } catch (e) {}
+    }
+    pendingFileRequests.delete(id);
+    updateCatalogButtonState(id, receivedFilesList.some(f => f.id === id) ? 'downloaded' : 'idle');
+    finishQueueItem(id, state, text);
+}
+
+function cancelIncoming(id, { quiet = false } = {}) {
+    const t = activeTransfers[id];
+    if (!t && !pendingFileRequests.has(id)) return false;
+    const conn = (t && t.conn) || activeConnections[0];
+    const name = t ? t.meta.name : ((peerCatalogFiles.find(f => f.id === id) || {}).name || 'file');
+    cancelledIncoming.add(id);
+    try { if (conn) conn.send({ type: 'file_cancel', id }); } catch (e) {}
+    dropIncoming(id, 'cancelled', 'Cancelled');
+    if (!quiet) showToast(`Cancelled: ${name}`, 'warning');
+    return true;
+}
+
+function cancelOutgoing(id, { quiet = false } = {}) {
+    if (!stopOutgoing(id)) return false;
+    activeConnections.forEach(c => { try { c.send({ type: 'file_cancel', id }); } catch (e) {} });
+    const nameEl = document.querySelector(`#q_${CSS.escape(id)} .queue-item-name`);
+    finishQueueItem(id, 'cancelled', 'Cancelled');
+    if (!quiet) showToast(`Cancelled: ${nameEl ? nameEl.title : 'file'}`, 'warning');
+    return true;
+}
+
+function cancelTransfer(id, direction, opts) {
+    const done = direction === 'upload' ? cancelOutgoing(id, opts) : cancelIncoming(id, opts);
+    if (!done) finishQueueItem(id, 'cancelled', 'Cancelled');   // already over: just tidy the row
+    return done;
+}
+
+function cancelAllTransfers() {
+    // Waiting files first, so stopping a running one doesn't start the next
+    const btns = [...document.querySelectorAll('#queueItemsList .queue-cancel-btn')];
+    const status = (b) => (document.getElementById('q_status_' + b.dataset.transferId) || {}).textContent || '';
+    btns.sort((a, b) => Number(!/^Waiting|^Requesting/.test(status(a))) - Number(!/^Waiting|^Requesting/.test(status(b))));
+    const n = btns.filter(b => cancelTransfer(b.dataset.transferId, b.dataset.direction, { quiet: true })).length;
+    if (n) showToast(`Cancelled ${n} transfer${n > 1 ? 's' : ''}`, 'warning');
 }
 
 // --- FLOATING QUEUE & PROGRESS UI ---
@@ -897,36 +1150,47 @@ function showFloatingQueue() {
     if (drawer) drawer.style.display = 'flex';
 }
 
-function renderQueueItem(id, filename, totalSize, direction) {
+function renderQueueItem(id, filename, totalSize, direction, statusText = '') {
     lastSpeedLoaded = 0;
     lastSpeedCheck = Date.now();
     const list = document.getElementById('queueItemsList');
     if (!list) return;
 
-    // Reuse existing queue DOM element if present to avoid duplicate elements
+    // Reuse the row if it exists (a waiting file that now starts)
     let el = document.getElementById('q_' + id);
     if (!el) {
         el = document.createElement('div');
         el.id = 'q_' + id;
-        el.style.cssText = "background:var(--input-bg); border:1px solid var(--border-color); border-radius:10px; padding:8px 12px; display:flex; flex-direction:column; gap:6px;";
         list.appendChild(el);
     }
-    const safeId = escapeHtml(id);  // id may come from the remote peer
-    el.innerHTML = `
-        <div style="display:flex; justify-content:space-between; align-items:center; font-size:12px;">
-            <span style="font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:65%;" title="${escapeHtml(filename)}">${direction === 'upload' ? '↑' : '↓'} ${escapeHtml(filename)}</span>
-            <span id="q_status_${safeId}" style="color:var(--accent-cyan); font-family:monospace; font-size:11px;">0% • ${formatSize(totalSize)}</span>
-        </div>
-        <div style="height:6px; background:rgba(255,255,255,0.08); border-radius:99px; overflow:hidden;">
-            <div id="q_bar_${safeId}" style="height:100%; width:0%; background:linear-gradient(90deg, var(--accent-blue), var(--accent-cyan)); transition:width 0.15s ease; border-radius:99px;"></div>
-        </div>
-    `;
+    clearTimeout(el._removeTimer);
+    el.className = 'queue-item';
+    el.innerHTML = queueItemHtml({
+        name: filename,
+        arrow: direction === 'upload' ? '↑' : '↓',
+        status: statusText || `0% • ${formatSize(totalSize)}`,
+        ids: { status: 'q_status_' + id, bar: 'q_bar_' + id, cancel: 'q_cancel_' + id },
+        cancel: { action: 'cancelTransfer', data: { 'transfer-id': id, direction } },
+    });
+    updateCancelAll();
+}
+
+function updateCancelAll() {
+    setCancelAllVisible(!!document.querySelector('#queueItemsList .queue-cancel-btn'));
 }
 
 let lastQueueProgressUpdate = 0;
+let queueProgressTrail = null;
 function updateQueueProgress(id, current, total) {
-    if (current < total && Date.now() - lastQueueProgressUpdate < 100) return;
+    clearTimeout(queueProgressTrail);
+    if (current < total && Date.now() - lastQueueProgressUpdate < 100) {
+        // Throttled: still show this value if nothing newer comes (otherwise a paused transfer shows an old %)
+        queueProgressTrail = setTimeout(() => updateQueueProgress(id, current, total), 120);
+        return;
+    }
     lastQueueProgressUpdate = Date.now();
+    const row = document.getElementById('q_' + id);
+    if (!row || row.matches('.is-done, .is-cancelled, .is-error')) return;   // finished rows keep their final text
     const bar = document.getElementById('q_bar_' + id);
     const status = document.getElementById('q_status_' + id);
     const speedEl = document.getElementById('queueSpeed');
@@ -950,30 +1214,33 @@ function updateQueueProgress(id, current, total) {
     }
 }
 
-function markQueueDone(id) {
-    const bar = document.getElementById('q_bar_' + id);
-    const status = document.getElementById('q_status_' + id);
-    if (bar) {
-        bar.style.width = '100%';
-        bar.style.background = 'var(--accent-green)';
-    }
-    if (status) status.innerText = 'Complete';
+// A row's final state ('done', 'cancelled', 'error'); it leaves the list a moment later
+function finishQueueItem(id, state, text) {
+    const el = document.getElementById('q_' + id);
+    if (!el) return;
+    setQueueItemState(el, state, text);
 
-    // Reset speed calculation for subsequent transfers
+    // Reset speed calculation for subsequent transfers (the speed shows 0 only when nothing else is running)
     lastSpeedLoaded = 0;
     lastSpeedCheck = Date.now();
     const speedEl = document.getElementById('queueSpeed');
-    if (speedEl) speedEl.innerText = '0 B/s';
+    if (speedEl && !document.querySelector('#queueItemsList .queue-cancel-btn')) speedEl.innerText = '0 B/s';
+    updateCancelAll();
 
-    setTimeout(() => {
-        const item = document.getElementById('q_' + id);
-        if (item) item.remove();
+    clearTimeout(el._removeTimer);
+    el._removeTimer = setTimeout(() => {
+        el.remove();
         const list = document.getElementById('queueItemsList');
         if (list && list.children.length === 0) {
             const drawer = document.getElementById('floatingQueue');
             if (drawer) drawer.style.display = 'none';
         }
-    }, 2500);
+        updateCancelAll();
+    }, state === 'done' ? 2500 : 3500);
+}
+
+function markQueueDone(id) {
+    finishQueueItem(id, 'done', 'Complete');
 }
 
 // --- FILE LIST RENDERING ---
@@ -1010,7 +1277,7 @@ function renderReceivedFilesUI() {
 
         list.innerHTML = receivedFilesList.map(f => `
             <li class="file-row">
-                <div class="file-icon">${getSmartIcon(f.category, f.ext)}</div>
+                <div class="file-icon ${/^[a-z]+$/.test(f.category || '') ? 'cat-' + f.category : ''}">${getSmartIcon(f.category, f.ext)}</div>
                 <div class="file-details">
                     <a href="#" data-action="preview" data-file-id="${escapeHtml(f.id)}" class="file-name" title="${escapeHtml(f.name)}">
                         ${escapeHtml(f.name)}
@@ -1041,38 +1308,26 @@ function renderPeerCatalog(files) {
         const isTransferring = !!activeTransfers[f.id];
         const isPending = pendingFileRequests.has(f.id);
 
-        let btnContent = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Download';
-        let btnClass = 'btn-primary';
-        let btnDisabled = '';
-        let btnStyle = 'padding:4px 10px; font-size:11px; border-radius:8px;';
-
+        let view = catalogButtonView('idle');
         if (isDownloaded) {
-            btnContent = 'Downloaded';
-            btnClass = 'btn-secondary';
-            btnStyle += ' color:var(--accent-green); border-color:var(--accent-green);';
+            view = catalogButtonView('downloaded');
         } else if (isTransferring) {
             const tr = activeTransfers[f.id];
-            const pct = tr ? Math.min(100, Math.round((tr.receivedBytes / (tr.meta?.size || 1)) * 100)) : 0;
-            btnContent = `${pct}%`;
-            btnClass = 'btn-secondary';
-            btnDisabled = 'disabled';
-            btnStyle += ' opacity:0.7; cursor:not-allowed;';
+            view = catalogButtonView('downloading', tr ? (tr.receivedBytes / (tr.meta?.size || 1)) * 100 : 0);
         } else if (isPending) {
-            btnContent = 'Requesting...';
-            btnClass = 'btn-secondary';
-            btnDisabled = 'disabled';
-            btnStyle += ' opacity:0.7; cursor:not-allowed;';
+            view = catalogButtonView('pending');
         }
+        const catClass = /^[a-z]+$/.test(f.category || '') ? `cat-${f.category}` : '';
 
         return `
             <li class="file-row">
-                <div class="file-icon">${getSmartIcon(f.category, f.ext)}</div>
+                <div class="file-icon ${catClass}">${getSmartIcon(f.category, f.ext)}</div>
                 <div class="file-details">
                     <span class="file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
                     <div class="file-size">${formatSize(f.size)}</div>
                 </div>
                 <div class="file-actions">
-                    <button id="btn_dl_${escapeHtml(f.id)}" class="${btnClass}" ${btnDisabled} data-action="requestFile" data-file-id="${escapeHtml(f.id)}" style="${btnStyle}">${btnContent}</button>
+                    <button type="button" id="btn_dl_${escapeHtml(f.id)}" class="action-circle-btn catalog-dl-btn ${view.cls}" ${view.disabled ? 'disabled' : ''} data-action="requestFile" data-file-id="${escapeHtml(f.id)}" title="${view.label}" aria-label="${view.label}">${view.html}</button>
                 </div>
             </li>
         `;
@@ -1080,39 +1335,38 @@ function renderPeerCatalog(files) {
 }
 
 // Update catalog download button state in real time
+// Round download button on the host's files (guest). The old wide "Download" label squeezed file names;
+// the icon keeps all four states: download, requesting, a progress ring with %, downloaded.
+const CATALOG_ICONS = {
+    download: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+    spinner: '<svg class="dl-spin" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></svg>',
+    done: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>',
+    // Shown over the ring/spinner on hover: a busy button cancels
+    cancel: '<span class="dl-cancel-x" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></span>',
+};
+
+function catalogButtonView(state, pct = 0) {
+    if (state === 'pending') return { cls: 'is-busy', html: CATALOG_ICONS.spinner + CATALOG_ICONS.cancel, label: 'Requesting the file… Tap to cancel', disabled: false };
+    if (state === 'downloading') {
+        const p = Math.max(0, Math.min(100, Math.round(pct)));
+        const ring = `<svg class="dl-ring" viewBox="0 0 36 36" aria-hidden="true"><circle class="dl-ring-track" cx="18" cy="18" r="15"/>`
+            + `<circle class="dl-ring-fill" cx="18" cy="18" r="15" stroke-dasharray="${(p * 0.9425).toFixed(1)} 94.25"/></svg>`;
+        return { cls: 'is-busy is-progress', html: `${ring}<span class="dl-pct">${p}</span>${CATALOG_ICONS.cancel}`, label: `Downloading, ${p}%. Tap to cancel`, disabled: false };
+    }
+    if (state === 'downloaded') return { cls: 'is-done', html: CATALOG_ICONS.done, label: 'Downloaded. Tap to download again', disabled: false };
+    return { cls: 'is-primary', html: CATALOG_ICONS.download, label: 'Download', disabled: false };
+}
+
 function updateCatalogButtonState(fileId, state, pct = 0) {
     const btn = document.getElementById('btn_dl_' + fileId);
     if (!btn) return;
-
-    if (state === 'pending') {
-        btn.disabled = true;
-        btn.className = 'btn-secondary';
-        btn.style.opacity = '0.7';
-        btn.style.cursor = 'not-allowed';
-        btn.innerHTML = 'Requesting...';
-    } else if (state === 'downloading') {
-        btn.disabled = true;
-        btn.className = 'btn-secondary';
-        btn.style.opacity = '0.7';
-        btn.style.cursor = 'not-allowed';
-        btn.innerHTML = `${pct}%`;
-    } else if (state === 'downloaded') {
-        btn.disabled = false;
-        btn.className = 'btn-secondary';
-        btn.style.opacity = '1';
-        btn.style.cursor = 'pointer';
-        btn.style.color = 'var(--accent-green)';
-        btn.style.borderColor = 'var(--accent-green)';
-        btn.innerHTML = 'Downloaded';
-    } else {
-        btn.disabled = false;
-        btn.className = 'btn-primary';
-        btn.style.opacity = '1';
-        btn.style.cursor = 'pointer';
-        btn.style.color = '';
-        btn.style.borderColor = '';
-        btn.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Download';
-    }
+    const view = catalogButtonView(state, pct);
+    btn.className = `action-circle-btn catalog-dl-btn ${view.cls}`;
+    btn.disabled = view.disabled;
+    btn.innerHTML = view.html;
+    btn.title = view.label;
+    btn.setAttribute('aria-label', view.label);
+    btn.removeAttribute('style');
 }
 
 // --- LIGHTBOX PREVIEW MODAL ---
@@ -1171,72 +1425,141 @@ function closePreview() {
     if (body) body.innerHTML = '';
 }
 
-// --- SHARED CLIPBOARD ---
-let currentClipboardText = "";
+// --- QUICK CHAT (peer to peer) ---
+// The same chat as the app: bubbles, names, Copy, unread badge. Messages travel over the data channel.
+// With several guests the host passes each message on, and a device that joins gets the chat so far.
+const MAX_CHAT_MESSAGES = 30;
+let chatMessages = [];   // { id, text, sender, fromHost, ts, own }
+let chatUnread = 0;
 
-function renderClipboardText(text) {
-    currentClipboardText = text || "";
-    const display = document.getElementById('clipboardCurrent');
-    if (!display) return;
-    if (text && text.trim().length > 0) {
-        display.innerHTML = `
-            <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:80%; font-size:12px;">${escapeHtml(text)}</span>
-            <button class="btn-secondary" data-action="copyClipboardText" style="padding:4px 10px; font-size:11px;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy</button>
-        `;
-    } else {
-        display.innerHTML = `<span style="color:var(--text-sub); font-size:12px;">Clipboard is empty.</span>`;
+function newChatId() {
+    return 'm_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+// Messages come from other devices: keep only plain, bounded values
+function normalizeChat(raw, conn) {
+    if (!raw || typeof raw.text !== 'string' || !raw.text.trim()) return null;
+    const fromHost = raw.type === 'clipboard' ? !isHost : !!raw.fromHost;   // old clipboard text: from the other side
+    return {
+        id: (typeof raw.id === 'string' && raw.id.length <= 40) ? raw.id : newChatId(),
+        text: raw.text.slice(0, 5000),
+        sender: cleanDeviceName(raw.sender) || (conn && conn._peerName) || (fromHost ? 'Host' : 'Device'),
+        fromHost,
+        ts: Number(raw.ts) || Date.now(),
+        own: false,
+    };
+}
+
+function addChatMessage(m) {
+    if (!m || chatMessages.some(x => x.id === m.id)) return false;
+    chatMessages.push(m);
+    chatMessages.sort((a, b) => a.ts - b.ts);   // history can arrive after newer live messages
+    if (chatMessages.length > MAX_CHAT_MESSAGES) chatMessages = chatMessages.slice(-MAX_CHAT_MESSAGES);
+    return true;
+}
+
+function isChatOpen() {
+    const modal = document.getElementById('clipboardModal');
+    return !!modal && modal.classList.contains('open');
+}
+
+function renderChat() {
+    const count = document.getElementById('chatMessageCount');
+    if (count) count.textContent = `${chatMessages.length}/${MAX_CHAT_MESSAGES}`;
+    const list = document.getElementById('clipboardChatList');
+    if (!list) return;
+    if (!chatMessages.length) {
+        const connected = activeConnections.some(c => c._approved);
+        list.innerHTML = `<div class="hub-empty">${connected ? 'No messages yet. Send text or a link to the other device.' : 'Messages show up here once a device is connected.'}</div>`;
+        return;
+    }
+    list.innerHTML = chatMessages.map(m => chatMessageHtml({
+        text: m.text,
+        sender: m.own ? 'You' : m.sender,
+        timeText: new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        role: m.own ? 'self' : (m.fromHost ? 'host' : 'peer'),
+    })).join('');
+    list.scrollTop = list.scrollHeight;
+}
+
+function updateChatBadges() {
+    document.querySelectorAll('[data-chat-badge]').forEach(el => {
+        el.textContent = chatUnread > 99 ? '99+' : String(chatUnread);
+        el.style.display = chatUnread > 0 ? 'inline-flex' : 'none';
+    });
+}
+
+function receiveChatMessage(raw, conn) {
+    const m = normalizeChat(raw, conn);
+    if (!addChatMessage(m)) return;
+    if (isHost) {
+        // Pass it on to the other devices in the room
+        const out = { type: 'chat', id: m.id, text: m.text, sender: m.sender, fromHost: false, ts: m.ts };
+        activeConnections.forEach(c => { if (c !== conn && c._approved) { try { c.send(out); } catch (e) {} } });
+    }
+    renderChat();
+    if (!isChatOpen()) {
+        chatUnread++;
+        updateChatBadges();
+        showToast(`${m.sender}: ${m.text.length > 60 ? m.text.slice(0, 57) + '…' : m.text}`, 'chat');
+        if (navigator.vibrate) navigator.vibrate([40, 30, 40]);
     }
 }
 
-function copyClipboardText(text) {
-    const textToCopy = (typeof text === 'string' && text) ? text : currentClipboardText;
-    if (!textToCopy) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(textToCopy).then(() => {
-            showToast('Copied to clipboard!', 'copy');
-        }).catch(() => {
-            legacyCopy(textToCopy);
-        });
-    } else {
-        legacyCopy(textToCopy);
-    }
+// Host: a device that just joined gets the conversation so far
+function sendChatHistory(conn) {
+    if (!chatMessages.length) return;
+    const messages = chatMessages.map(m => ({
+        id: m.id, text: m.text, ts: m.ts,
+        sender: m.own ? deviceDisplayName() : m.sender,
+        fromHost: m.own ? true : m.fromHost,
+    }));
+    try { conn.send({ type: 'chat_history', messages }); } catch (e) {}
 }
 
-function legacyCopy(val) {
-    try {
-        const ta = document.createElement('textarea');
-        ta.value = val;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        showToast('Copied to clipboard!', 'copy');
-    } catch(e) {
-        showToast('Could not copy to clipboard', 'error');
-    }
-}
-
-function sendClipboardP2P() {
+function sendChat() {
     const input = document.getElementById('clipboardInput');
-    if (!input || !input.value.trim()) return;
-
-    const text = input.value.trim();
-    renderClipboardText(text);
-
-    if (activeConnections.length > 0) {
-        activeConnections.forEach(conn => {
-            conn.send({
-                type: 'clipboard',
-                text: text
-            });
-        });
-        input.value = '';
-        showToast('Shared with peer!', 'chat');
-    } else {
-        showToast('No peer connected to receive text', 'warning');
+    const text = input ? input.value.trim() : '';
+    if (!text) return;
+    const targets = activeConnections.filter(c => c._approved);
+    if (!targets.length) {
+        showToast('No device connected yet', 'warning');
+        return;
     }
+    const m = { id: newChatId(), text: text.slice(0, 5000), sender: deviceDisplayName(), fromHost: isHost, ts: Date.now(), own: true };
+    addChatMessage(m);
+    const out = { type: 'chat', id: m.id, text: m.text, sender: m.sender, fromHost: m.fromHost, ts: m.ts };
+    targets.forEach(c => { try { c.send(out); } catch (e) {} });
+    input.value = '';
+    renderChat();
+}
+
+function toggleChat(open) {
+    const modal = document.getElementById('clipboardModal');
+    if (!modal) return;
+    const show = typeof open === 'boolean' ? open : !modal.classList.contains('open');
+    modal.classList.toggle('open', show);
+    if (show) {
+        chatUnread = 0;
+        updateChatBadges();
+        renderChat();
+        const input = document.getElementById('clipboardInput');
+        if (input) setTimeout(() => input.focus(), 100);
+    }
+}
+
+// A new room starts with an empty chat
+function resetChat() {
+    chatMessages = [];
+    chatUnread = 0;
+    updateChatBadges();
+    renderChat();
+}
+
+// The chat buttons only make sense inside a room
+function setChatEntryVisible(visible) {
+    document.querySelectorAll('[data-chat-entry]').forEach(el => { el.hidden = !visible; });
+    if (!visible) toggleChat(false);
 }
 
 // Keypad Input Controller for Joining
@@ -1332,14 +1655,34 @@ window.addEventListener('DOMContentLoaded', () => {
 const closeMenu = () => closeNavMenu();
 registerActions({
     // Page-specific menu items (shared navbar/menu actions are registered by js/core/shell.js)
-    openClipboard: () => { document.getElementById('clipboardModal').classList.add('open'); closeMenu(); },
     renameDevice: () => promptDeviceName(),
+
+    // Quick Chat
+    toggleChat: () => { toggleChat(); closeMenu(); },
+    closeChat: () => toggleChat(false),
+    sendChat: () => sendChat(),
+    copyChatMessage: (el) => copyChatMessage(el, el.dataset.text),
 
     // Rooms
     startHost: () => startHostMode(),
     startJoin: () => startJoinMode(),
     copyShareLink: () => copyShareLink(),
     keypadDigit: (el) => keypadAdd(el.dataset.digit),
+
+    // Join card (guest)
+    joinCancel: () => { leaveRoom(); showKeypadAgain(); },
+    joinNewPin: () => { leaveRoom(); showKeypadAgain(); },
+    joinRetry: () => { leaveRoom(); connectToHost(joinPin); },
+    joinBackToStart: () => {
+        leaveRoom();
+        hideJoinOverlay();
+        document.getElementById('screenClient').style.display = 'none';
+        document.getElementById('screenLanding').style.display = 'flex';
+        setChatEntryVisible(false);
+        keypadClear();   // "Join a Room" again must start with an empty PIN, not the old room's
+        if (new URLSearchParams(location.search).has('room')) history.replaceState(null, '', location.pathname);
+    },
+    joinStay: () => hideJoinOverlay(),
     keypadClear: () => keypadClear(),
     keypadBack: () => keypadBack(),
 
@@ -1348,10 +1691,8 @@ registerActions({
     sendPickedFiles: (el) => sendFiles(el.files),
     preview: (el, e) => { e.preventDefault(); openPreviewBlobById(el.dataset.fileId); },
     requestFile: (el) => requestFileFromHost(el.dataset.fileId),
+    cancelTransfer: (el) => cancelTransfer(el.dataset.transferId, el.dataset.direction),
+    cancelAllTransfers: () => cancelAllTransfers(),
     closePreview: () => closePreview(),
 
-    // Shared clipboard
-    closeClipboard: () => document.getElementById('clipboardModal').classList.remove('open'),
-    sendClipboard: () => sendClipboardP2P(),
-    copyClipboardText: () => copyClipboardText(),
 });

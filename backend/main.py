@@ -770,7 +770,8 @@ def update_upload(transfer_id, current):
                 batch["updated"] = time.time()
 
 def finish_upload(transfer_id, ok):
-    """Stop tracking a file; a completed one counts towards its batch. Safe to call twice."""
+    """Stop tracking a file; a completed one counts towards its batch. A cancelled or failed one leaves the
+    batch's totals, so the Host's bar can still reach 100% for the rest. Safe to call twice."""
     with state_lock:
         transfer = upload_status.pop(transfer_id, None) if transfer_id else None
         batch = upload_batches.get(transfer["batch"]) if transfer else None
@@ -779,6 +780,9 @@ def finish_upload(transfer_id, ok):
             if ok:
                 batch["done_files"] += 1
                 batch["done_bytes"] += transfer["total"]
+            else:
+                batch["files"] = max(0, batch["files"] - 1)
+                batch["bytes"] = max(0, batch["bytes"] - transfer["total"])
 
 def upload_snapshot():
     """Everything being received right now, combined into one status for the Host's progress bar.
