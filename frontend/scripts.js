@@ -9,7 +9,7 @@ import { showToast } from './js/core/toast.js';
 import { applySavedTheme } from './js/core/theme.js';
 import { registerActions } from './js/core/actions.js';
 import { copyToClipboard, copyChatMessage, chatMessageHtml } from './js/core/chat.js';
-import { queueItemHtml, setQueueItemState, setCancelAllVisible } from './js/core/upload-queue.js';
+import { queueItemHtml, setQueueItemState, setCancelAllVisible, showQueue, hideQueue } from './js/core/upload-queue.js';
 import { showPyShareConfirm, showPySharePrompt, showPyShareAlert, closeNavMenu, setHostNameDisplays } from './js/core/shell.js';
 
 let pcFiles = [];
@@ -217,8 +217,7 @@ class UploadQueueManager {
     addFiles(files, uploadUrl = '/') {
         if (!files || !files.length) return;
 
-        const drawer = document.getElementById('floatingQueue');
-        if (drawer) drawer.style.display = 'flex';
+        showQueue();
         this.batchSummaryShown = false;
         clearTimeout(this.hideTimer);
         const speedEl = document.getElementById('queueSpeed');
@@ -327,8 +326,7 @@ class UploadQueueManager {
                 }
                 clearTimeout(this.hideTimer);
                 this.hideTimer = setTimeout(() => {
-                    const drawer = document.getElementById('floatingQueue');
-                    if (drawer) drawer.style.display = 'none';
+                    hideQueue();
                     const list = document.getElementById('queueItemsList');
                     if (list) list.innerHTML = '';
                     this.queue = [];
