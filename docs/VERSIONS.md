@@ -31,7 +31,7 @@ what each one can do, and which files belong to it.
 | Send a whole folder | ✅ | ✅ | ➖ |
 | Receive files | ✅ saved to `Received_Files` | ✅ download from the PC's shared list | ✅ download in the browser |
 | Preview (images, video, text) | ✅ | ✅ | ✅ |
-| Upload queue (progress, minimize) | ✅ | ✅ | ✅ |
+| Transfer bar (progress, time left, speed; starts small, tap it to see every file) | ✅ | ✅ | ✅ |
 | Cancel a transfer (✕ per file, "Cancel all") | ✅ uploads | ✅ uploads (downloads: the browser's own cancel) | ✅ sending and receiving; the other device is told. Tapping the download ring also cancels (asks first) |
 | Open folder in File Explorer | ✅ | ➖ (phone) | ➖ (browser) |
 
@@ -42,6 +42,7 @@ what each one can do, and which files belong to it.
 | Quick Chat (bubbles, names, links, Copy) | ✅ "Clipboard" tab in the hub | ✅ chat button + menu | ✅ chat button + menu (shown once in a room) |
 | Unread badge + toast | ✅ | ✅ | ✅ |
 | Keeps the last 30 messages | ✅ on the PC server | ✅ (from the PC) | ✅ in the room (new joiners get the history) |
+| Message sent while the other device is away | ➖ | ➖ | ✅ shows "Sending…", delivered when it is back |
 | Attach a file / screenshot in chat | ✅ | ✅ | ➖ use file sharing instead |
 | Clear chat | ✅ host only | ➖ | ➖ (gone when the room closes) |
 | Auto-copy incoming messages to the PC clipboard | ✅ | ➖ | ➖ |
@@ -54,8 +55,11 @@ what each one can do, and which files belong to it.
 | PIN | ✅ rotating (30 s) or static | enters it on the login page | ✅ 4-digit room PIN |
 | QR code | ✅ PyShare-styled, made in memory (never saved to disk) | scans it | ✅ room QR |
 | Knock (ask to join without a PIN) | ✅ accept / decline | ✅ knock button on login | ✅ the host always accepts or declines each device |
-| Join card (connecting / waiting / declined / disconnected) | ➖ | ➖ | ✅ guest side |
-| Connected devices list | ✅ "Peers" tab | ➖ | ➖ only a "connected" badge (the host still approves each device by name) |
+| Join card (connecting / waiting / declined / reconnecting / disconnected) | ➖ | ➖ | ✅ guest side |
+| Connected devices list | ✅ "Devices" tab | ➖ | ✅ "Devices" card for the host (with Remove) and for every guest |
+| After a refresh | ✅ stays | ✅ stays signed in (24 h, until the PC app restarts) | ✅ the room reopens and devices reconnect by themselves, no PIN |
+| After closing the page and coming back | ✅ | ✅ also when reopening the login link | ✅ "Continue" on the start screen (12 h), no PIN |
+| Leave on purpose | ➖ | ➖ | ✅ menu: "Leave Room" / "Close Room" (after that the PIN is needed again) |
 | Activity log | ✅ "Log" tab | ➖ | ➖ |
 | Internet sharing (Cloudflare tunnel) | ✅ | opens the tunnel link | ➖ (already online) |
 | Stop the server | ✅ | ➖ | ➖ |
@@ -90,6 +94,9 @@ what each one can do, and which files belong to it.
 | `js/core/*.js` | All | Shared modules: toast, theme, menu, dialogs, upload queue, **chat**, … |
 
 The backend (`backend/main.py`) only serves the Desktop app and the Phone page.
+How a Web-version room is remembered: `js/core/room-store.js` (only used by `p2p.js`) keeps the PIN and a secret key per device
+in the browser. Files the host shared are **not** kept: browsers drop them on a refresh, so the host adds them again.
+
 The Web version needs no backend: PeerJS handles the handshake, then the browsers talk directly.
 
 ## Rules to keep them apart
@@ -99,6 +106,6 @@ The Web version needs no backend: PeerJS handles the handshake, then the browser
 - **Deploys:**
   - Vercel publishes only the Web version (`.vercelignore` lists the app-only files).
   - The PyInstaller spec ships everything the app needs.
-  - Adding a new shared file under `js/core/` means adding it to `sw.js` and to the CI asset list in `.github/workflows/ci.yml`.
+  - Adding a new shared file under `js/core/` means adding it to `sw.js` (if an app page uses it) and to the CI asset list in `.github/workflows/ci.yml`.
 - **One look everywhere:** chat bubbles, toasts, dialogs, the menu and the upload queue come from `js/core/`.
   Change them there, not in a page file.
