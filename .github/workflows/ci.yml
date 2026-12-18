@@ -63,6 +63,7 @@ jobs:
             "frontend/js/core/icons.js"
             "frontend/js/core/mode.js"
             "frontend/js/core/nav.js"
+            "frontend/js/core/room-store.js"
             "frontend/js/core/shell.js"
             "frontend/js/core/theme.js"
             "frontend/js/core/toast.js"
