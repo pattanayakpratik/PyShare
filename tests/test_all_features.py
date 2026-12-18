@@ -1823,6 +1823,46 @@ class TestPyShareAllFeatures(unittest.TestCase):
         self.assertNotIn("File is currently downloading", p2p)
         print("  [PASS] Step 6.4: Uploads and downloads can be cancelled on every page")
 
+    def test_41_login_link_with_valid_session_goes_straight_in(self):
+        """A phone that reopens its login link while signed in isn't asked for the PIN again."""
+        with main.state_lock:
+            pin = main.CURRENT_PIN
+        body = urllib.parse.urlencode({"pin": pin}).encode("utf-8")
+        req = urllib.request.Request(f"{self.base_url}/login", data=body, method="POST",
+                                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        with urllib.request.urlopen(req, timeout=3) as res:
+            token = re.search(r"pyshare_session=([a-f0-9]+)", res.headers.get("Set-Cookie", "")).group(1)
+
+        def open_login(cookie):
+            r = urllib.request.Request(f"{self.base_url}/login.html?pin=0000", headers={"Cookie": cookie} if cookie else {})
+            with urllib.request.urlopen(r, timeout=3) as res:
+                return urllib.parse.urlparse(res.geturl()).path
+        self.assertEqual(open_login(f"pyshare_session={token}"), "/client")
+        self.assertEqual(open_login("pyshare_session=deadbeef"), "/login.html")
+        self.assertEqual(open_login(None), "/login.html")
+        print("  [PASS] Step 6.5: A signed-in phone skips the login page")
+
+    def test_42_web_room_survives_refresh_and_lists_devices(self):
+        """Web version: the room is remembered, devices rejoin by proving a secret, both sides list devices,
+        transfers show the time left, and the transfer panel stays below dialogs and the chat."""
+        read = lambda *parts: open(os.path.join(main.ASSET_DIR, *parts), encoding="utf-8").read()
+        page, p2p, store = read("index.html"), read("p2p.js"), read("js", "core", "room-store.js")
+        self.assertIn("sessionStorage", store)
+        self.assertIn("localStorage", store)
+        self.assertIn("crypto.getRandomValues", store)
+        self.assertNotIn("Math.random", store, "Room secrets must not come from Math.random")
+        for element in ("hostDeviceList", "clientDeviceList", "continueCard"):
+            self.assertIn(f'id="{element}"', page)
+        self.assertIn('data-action="leaveRoom"', page)
+        for message in ("resume_challenge", "resume_proof", "resume_unknown", "room_closed", "devices", "chat_ack", "ping"):
+            self.assertIn(f"type: '{message}'" if message != "room_closed" else "'room_closed'", p2p)
+        self.assertIn("data.key !== device.guestKey", p2p, "The host must check the device's secret")
+        self.assertIn("formatEta(", p2p)
+        self.assertIn("showQueue()", p2p)
+        queue_css = re.search(r"\.floating-queue \{(.*?)\}", read("styles.css"), re.S).group(1)
+        self.assertLess(int(re.search(r"z-index: (\d+)", queue_css).group(1)), 1000)
+        print("  [PASS] Step 6.6: Web rooms survive a refresh and list their devices")
+
 
 if __name__ == "__main__":
     suite = unittest.TestLoader().loadTestsFromTestCase(TestPyShareAllFeatures)
