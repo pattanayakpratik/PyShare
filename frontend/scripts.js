@@ -3,11 +3,12 @@
    ========================================================================== */
 
 import { escapeHtml } from './js/core/html.js';
-import { formatSize, formatEta } from './js/core/format.js';
+import { formatSize, formatEta, formatRelativeTime } from './js/core/format.js';
 import { getSmartIcon, toastIcon as getToastSvg } from './js/core/icons.js';
 import { showToast } from './js/core/toast.js';
 import { applySavedTheme } from './js/core/theme.js';
 import { registerActions } from './js/core/actions.js';
+import { watchFileDrops } from './js/core/drop-files.js';
 import { copyToClipboard, copyChatMessage, chatMessageHtml } from './js/core/chat.js';
 import { queueItemHtml, setQueueItemState, setCancelAllVisible, showQueue, hideQueue } from './js/core/upload-queue.js';
 import { showPyShareConfirm, showPySharePrompt, showPyShareAlert, closeNavMenu, setHostNameDisplays } from './js/core/shell.js';
@@ -134,74 +135,6 @@ function initSSE() {
 
 
 
-
-
-async function extractFilesFromDataTransfer(dataTransfer) {
-    if (!dataTransfer) return [];
-    const items = dataTransfer.items;
-    if (!items || !items.length) {
-        return Array.from(dataTransfer.files || []);
-    }
-
-    const files = [];
-
-    async function traverseDirectory(entry, path = "") {
-        if (entry.isFile) {
-            return new Promise((resolve) => {
-                entry.file((file) => {
-                    if (path) {
-                        try {
-                            Object.defineProperty(file, 'webkitRelativePath', {
-                                value: path + file.name,
-                                writable: false
-                            });
-                        } catch (e) {}
-                    }
-                    files.push(file);
-                    resolve();
-                }, () => resolve());
-            });
-        } else if (entry.isDirectory) {
-            const dirReader = entry.createReader();
-            const readBatch = () => {
-                return new Promise((resolve) => {
-                    dirReader.readEntries(async (entries) => {
-                        if (!entries || !entries.length) {
-                            resolve();
-                        } else {
-                            for (const child of entries) {
-                                await traverseDirectory(child, path + entry.name + "/");
-                            }
-                            await readBatch();
-                            resolve();
-                        }
-                    }, () => resolve());
-                });
-            };
-            await readBatch();
-        }
-    }
-
-    const promises = [];
-    for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (typeof item.webkitGetAsEntry === 'function') {
-            const entry = item.webkitGetAsEntry();
-            if (entry) {
-                promises.push(traverseDirectory(entry));
-                continue;
-            }
-        }
-        const file = item.getAsFile ? item.getAsFile() : null;
-        if (file) files.push(file);
-    }
-
-    if (promises.length > 0) {
-        await Promise.all(promises);
-    }
-
-    return files.length > 0 ? files : Array.from(dataTransfer.files || []);
-}
 
 
 // --- MULTI-FILE UPLOAD QUEUE WITH LIVE SPEED, ETA & CANCELLATION ---
@@ -468,61 +401,22 @@ function handleFiles(files) {
 function setupDragDrop() {
     const dropZone = document.getElementById('dropZone');
     if (!dropZone) return;
-
-    let overlay = null;
-    let dragDepth = 0;
-    const isFileDrag = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
-
-    const showOverlay = () => {
-        if (!overlay) {
-            const host = window.isHostSession === true;
-            overlay = document.createElement('div');
-            overlay.className = 'page-drop-overlay';
-            overlay.innerHTML = `<div class="page-drop-card">
-                <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-                <strong>${host ? 'Drop to share' : 'Drop to send to the host'}</strong>
-                <span>${host ? 'Connected devices will be able to download them' : 'Files are saved on the host computer'}</span>
-            </div>`;
-            document.body.appendChild(overlay);
-        }
-        overlay.classList.add('visible');
-        dropZone.classList.add('dragover');
-    };
-    const hideOverlay = () => {
-        dragDepth = 0;
-        if (overlay) overlay.classList.remove('visible');
-        dropZone.classList.remove('dragover');
-    };
-
-    window.addEventListener('dragenter', (e) => {
-        if (!isFileDrag(e)) return;
-        e.preventDefault();
-        dragDepth++;
-        showOverlay();
-    }, false);
-    window.addEventListener('dragover', (e) => e.preventDefault(), false);
-    window.addEventListener('dragleave', (e) => {
-        if (!isFileDrag(e)) return;
-        dragDepth = Math.max(0, dragDepth - 1);
-        if (dragDepth === 0) hideOverlay();
-    }, false);
-    window.addEventListener('drop', async (e) => {
-        e.preventDefault();
-        hideOverlay();
-        if (!isFileDrag(e)) return;
-        const files = await extractFilesFromDataTransfer(e.dataTransfer);
-        if (!files || !files.length) return;
-
-        const chatOpen = (document.getElementById('clipboardModal')?.classList.contains('open'))
-            || (document.getElementById('hubClipPane')?.classList.contains('active') && e.target.closest?.('#hubClipPane'));
-        if (chatOpen) {
-            files.forEach(f => uploadChatAttachment(f));
-        } else if (window.handleFilesCustom) {
-            window.handleFilesCustom(files);
-        } else {
-            handleFiles(files);
-        }
-    }, false);
+    watchFileDrops({
+        target: () => window.isHostSession === true
+            ? { zone: dropZone, title: 'Drop to share', text: 'Connected devices will be able to download them' }
+            : { zone: dropZone, title: 'Drop to send to the host', text: 'Files are saved on the host computer' },
+        onFiles: (files, e) => {
+            const chatOpen = (document.getElementById('clipboardModal')?.classList.contains('open'))
+                || (document.getElementById('hubClipPane')?.classList.contains('active') && e.target.closest?.('#hubClipPane'));
+            if (chatOpen) {
+                files.forEach(f => uploadChatAttachment(f));
+            } else if (window.handleFilesCustom) {
+                window.handleFilesCustom(files);
+            } else {
+                handleFiles(files);
+            }
+        },
+    });
 }
 
 // --- FILE FETCHING & RENDERING ---
@@ -564,16 +458,6 @@ function renderMobileFiles() {
     renderFileList(filtered, 'mobile-list', query ? 'No received files match your search' : 'No files received yet. Files sent from phones land here.', 'received');
 }
 
-// "just now", "5 min ago", "3 h ago", "Yesterday", "12 Nov"
-function formatRelativeTime(unixSeconds) {
-    if (!unixSeconds) return '';
-    const diff = Math.max(0, Date.now() / 1000 - unixSeconds);
-    if (diff < 60) return 'just now';
-    if (diff < 3600) return `${Math.floor(diff / 60)} min ago`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)} h ago`;
-    if (diff < 172800) return 'Yesterday';
-    return new Date(unixSeconds * 1000).toLocaleDateString([], { day: 'numeric', month: 'short' });
-}
 
 function renderFileList(files, elementId, emptyMsg, folderType) {
     const list = document.getElementById(elementId);
