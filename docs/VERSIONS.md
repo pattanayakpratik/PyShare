@@ -104,7 +104,11 @@ The Web version needs no backend: PeerJS handles the handshake, then the browser
 - **Show something only in the app / only on the web:** add `data-pyshare-only="app"` or `data-pyshare-only="web"`.
   `styles.css` hides it in the other mode.
 - **Deploys:**
+  - Merging a pull request into `main` deploys both the Web version and the Desktop app.
   - Vercel publishes only the Web version (`.vercelignore` lists the app-only files).
+  - The Desktop app is built and published on GitHub Releases by the "Windows App" job in `.github/workflows/ci.yml`.
+    The version goes up by itself (5.0.0 → 5.0.1). For a bigger step, set `APP_VERSION` in `backend/main.py` to the new
+    version (e.g. `5.1.0`) and add a "What's New in v5.1.0" section to `README.md`: it becomes the release notes.
   - The PyInstaller spec ships everything the app needs.
   - Adding a new shared file under `js/core/` means adding it to `sw.js` (if an app page uses it) and to the CI asset list in `.github/workflows/ci.yml`.
 - **One look everywhere:** chat bubbles, toasts, dialogs, the menu and the upload queue come from `js/core/`.
