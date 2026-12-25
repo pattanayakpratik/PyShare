@@ -32,9 +32,10 @@
             "nav nav nav"
             "stat stat stat"
             "col-connect col-files col-hub";
-        height: 100vh;
-        max-height: 100vh;
-        height: 100dvh;      /* tablets in landscape: exclude browser toolbars */
+        /* --queue-space: the small transfer bar sits under the studio, not on top of the chat's message box
+           (opened, the panel goes over the page: making room for all of it would hide "Add to Shared") */
+        height: calc(100vh - min(var(--queue-space, 0px), 90px));
+        height: calc(100dvh - min(var(--queue-space, 0px), 90px));      /* dvh: tablets in landscape exclude browser toolbars */
         max-height: 100dvh;
         overflow: hidden;
         gap: 12px;

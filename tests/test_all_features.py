@@ -21,6 +21,7 @@ import ctypes
 import re
 import unittest
 import tempfile
+import importlib.util
 import shutil
 
 # Ensure project root is in sys.path
@@ -126,7 +127,7 @@ class TestPyShareAllFeatures(unittest.TestCase):
             return tuple(int(p) for p in parts[:3]) if parts else (0, 0, 0)
 
         current = parse_version_tuple(main.APP_VERSION)
-        higher = parse_version_tuple("5.0.0")
+        higher = parse_version_tuple("99.0.0")
         lower = parse_version_tuple("4.0.0")
         same = parse_version_tuple(main.APP_VERSION)
 
@@ -1822,6 +1823,83 @@ class TestPyShareAllFeatures(unittest.TestCase):
         self.assertIn("cancelledIncoming.has(msg.id)", p2p)
         self.assertNotIn("File is currently downloading", p2p)
         print("  [PASS] Step 6.4: Uploads and downloads can be cancelled on every page")
+
+    def test_41_login_link_with_valid_session_goes_straight_in(self):
+        """A phone that reopens its login link while signed in isn't asked for the PIN again."""
+        with main.state_lock:
+            pin = main.CURRENT_PIN
+        body = urllib.parse.urlencode({"pin": pin}).encode("utf-8")
+        req = urllib.request.Request(f"{self.base_url}/login", data=body, method="POST",
+                                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        with urllib.request.urlopen(req, timeout=3) as res:
+            token = re.search(r"pyshare_session=([a-f0-9]+)", res.headers.get("Set-Cookie", "")).group(1)
+
+        def open_login(cookie):
+            r = urllib.request.Request(f"{self.base_url}/login.html?pin=0000", headers={"Cookie": cookie} if cookie else {})
+            with urllib.request.urlopen(r, timeout=3) as res:
+                return urllib.parse.urlparse(res.geturl()).path
+        self.assertEqual(open_login(f"pyshare_session={token}"), "/client")
+        self.assertEqual(open_login("pyshare_session=deadbeef"), "/login.html")
+        self.assertEqual(open_login(None), "/login.html")
+        print("  [PASS] Step 6.5: A signed-in phone skips the login page")
+
+    def test_42_web_room_survives_refresh_and_lists_devices(self):
+        """Web version: the room is remembered, devices rejoin by proving a secret, both sides list devices,
+        transfers show the time left, and the transfer panel stays below dialogs and the chat."""
+        read = lambda *parts: open(os.path.join(main.ASSET_DIR, *parts), encoding="utf-8").read()
+        page, p2p, store = read("index.html"), read("p2p.js"), read("js", "core", "room-store.js")
+        self.assertIn("sessionStorage", store)
+        self.assertIn("localStorage", store)
+        self.assertIn("crypto.getRandomValues", store)
+        self.assertNotIn("Math.random", store, "Room secrets must not come from Math.random")
+        for element in ("hostDeviceList", "clientDeviceList", "continueCard"):
+            self.assertIn(f'id="{element}"', page)
+        self.assertIn('data-action="leaveRoom"', page)
+        for message in ("resume_challenge", "resume_proof", "resume_unknown", "room_closed", "devices", "chat_ack", "ping"):
+            self.assertIn(f"type: '{message}'" if message != "room_closed" else "'room_closed'", p2p)
+        self.assertIn("data.key !== device.guestKey", p2p, "The host must check the device's secret")
+        self.assertIn("formatEta(", p2p)
+        self.assertIn("showQueue()", p2p)
+        queue_css = re.search(r"\.floating-queue \{(.*?)\}", read("styles.css"), re.S).group(1)
+        self.assertLess(int(re.search(r"z-index: (\d+)", queue_css).group(1)), 1000)
+        print("  [PASS] Step 6.6: Web rooms survive a refresh and list their devices")
+
+    def test_43_app_release_version(self):
+        """Merging into main releases the app: the next version is worked out and written into every file that shows it."""
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        script = os.path.join(root, ".github", "scripts", "app_release.py")
+        spec = importlib.util.spec_from_file_location("app_release", script)
+        rel = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rel)
+
+        self.assertEqual(rel.next_version("5.0.0", "4.9.3", True), "5.0.0")   # planned version
+        self.assertEqual(rel.next_version("5.0.0", "5.0.0", True), "5.0.1")   # nobody raised it: still ships
+        self.assertEqual(rel.next_version("5.0.0", "5.0.9", True), "5.0.10")
+        self.assertEqual(rel.next_version("5.0.0", "5.0.0", False), "")       # nothing new in the app
+        self.assertEqual(rel.next_version("5.0.10", "5.0.9", False), "5.0.10")
+
+        version = main.APP_VERSION
+        for path in rel.VERSION_FILES:
+            text = rel.read(path)
+            self.assertEqual(rel.stamp_text(path, text, version), text, f"{path} has another version than APP_VERSION")
+            stamped = rel.stamp_text(path, text, "7.8.90")
+            self.assertIn("7.8.90", stamped)
+            self.assertNotIn(version, stamped, path)
+        print("  [PASS] Step 6.7: App release version is worked out and stamped everywhere")
+
+    def test_44_tray_menu_functions_exist_in_the_page(self):
+        """Functions the desktop app calls in its window must be global: ES module functions are not by themselves."""
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        with open(os.path.join(root, "backend", "app_gui.py"), encoding="utf-8") as f:
+            called = set(re.findall(r"typeof (\w+) === 'function'", f.read()))
+        self.assertIn("checkForUpdates", called)
+        scripts = ""
+        for name in (("host_scripts.js",), ("landing.js",), ("js", "core", "updates.js")):
+            with open(os.path.join(main.ASSET_DIR, *name), encoding="utf-8") as f:
+                scripts += f.read()
+        for name in called:
+            self.assertIn(f"window.{name} = {name};", scripts)
+        print("  [PASS] Step 6.8: The tray menu's Check for Updates reaches the page")
 
 
 if __name__ == "__main__":

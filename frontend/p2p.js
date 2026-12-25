@@ -4,13 +4,14 @@
    ========================================================================== */
 
 import { escapeHtml } from './js/core/html.js';
-import { formatSize, getCategory } from './js/core/format.js';
+import { formatSize, formatEta, getCategory } from './js/core/format.js';
 import { getSmartIcon } from './js/core/icons.js';
 import { showToast } from './js/core/toast.js';
 import { applySavedTheme } from './js/core/theme.js';
 import { registerActions } from './js/core/actions.js';
 import { copyToClipboard, copyChatMessage, chatMessageHtml } from './js/core/chat.js';
-import { queueItemHtml, setQueueItemState, setCancelAllVisible } from './js/core/upload-queue.js';
+import { queueItemHtml, setQueueItemState, setCancelAllVisible, showQueue, hideQueue } from './js/core/upload-queue.js';
+import { loadTabRoom, loadLastRoom, saveRoom, forgetRoom, randomKey, claimRoom, releaseRoom } from './js/core/room-store.js';
 import { showPyShareConfirm, showPySharePrompt, closeNavMenu } from './js/core/shell.js';
 
 applySavedTheme();
@@ -28,8 +29,6 @@ let activeFileStreams = {}; // fileId -> FileSystemWritableFileStream
 let peerCatalogFiles = [];
 let pendingFileRequests = new Set(); // fileId Set to prevent duplicate requests
 let cancelledIncoming = new Set(); // ids this device cancelled: their late data is ignored
-let lastSpeedCheck = Date.now();
-let lastSpeedLoaded = 0;
 
 // --- PEERJS WEBRTC P2P MANAGER ---
 // Robust ICE configuration including STUN & free public TURN relays for symmetric NAT / CGNAT mobile data traversal
@@ -89,44 +88,131 @@ window.setCustomIceServers = function(servers) {
     return false;
 };
 
+// --- THE ROOM THIS DEVICE IS IN ---
+// Kept by js/core/room-store.js so a refresh, a lost connection or coming back later needs no PIN and no new
+// approval. The host hands every device it accepts an id (rid) and two secrets. To get back in, the device
+// sends the id, the host proves itself with hostKey, then the device proves itself with guestKey: a stranger
+// who takes over a 4-digit PIN can play neither side.
+//   host:  { role: 'host',  pin, token, devices: [{ rid, hostKey, guestKey, name, kind }], ownIds, chat }
+//   guest: { role: 'guest', pin, rid, hostKey, guestKey, hostName, ownIds, chat }
+const PROTOCOL = 2;          // sent as v: this version can reconnect, confirms chat messages, sends pings
+const MAX_DEVICES = 20;
+let room = null;
+let guestDeviceList = [];    // guest: everyone in the room, as announced by the host
+
+function persistRoom() {
+    if (!room) return;
+    room.chat = chatMessages;
+    // Added to, not replaced: in a reopened tab the chat is empty until the host sends it again
+    room.ownIds = [...new Set([...(room.ownIds || []), ...chatMessages.filter(m => m.own).map(m => m.id)])].slice(-60);
+    saveRoom(room);
+}
+
+function showScreen(id) {
+    ['screenLanding', 'screenHost', 'screenKeypad', 'screenClient'].forEach(s => {
+        document.getElementById(s).style.display = s === id ? 'flex' : 'none';
+    });
+}
+
 // Start as Mobile Host
 function startHostMode() {
-    isHost = true;
-    currentPin = Math.floor(1000 + Math.random() * 9000).toString();
-    const peerId = 'pyshare-v4-' + currentPin;
+    const fresh = { role: 'host', pin: Math.floor(1000 + Math.random() * 9000).toString(), token: randomKey(), devices: [] };
+    claimRoom(fresh);
+    openHostRoom(fresh, false);
+}
 
-    document.getElementById('screenLanding').style.display = 'none';
-    document.getElementById('screenHost').style.display = 'flex';
-    resetChat();
-    setChatEntryVisible(true);
+function openHostRoom(saved, resumed) {
+    isHost = true;
+    room = saved;
+    room.devices = room.devices || [];
+    currentPin = room.pin;
+
+    showScreen('screenHost');
+    resetChat(resumed ? room.chat : null);
+    setRoomEntriesVisible(true);
     document.getElementById('hostPinDisplay').innerText = currentPin;
     generateHostQR(currentPin);
-    updateConnectionStatus('Ready! Waiting for device to scan...', 'blue');
+    openHostPeer(resumed);
+    persistRoom();
+    renderDevices();
+}
 
+// Register the room with the connection service, and stay registered: without that nobody can join or come back.
+let brokerTimer = null;
+let brokerRetries = 0;
+
+function openHostPeer(resumed, idTries = 0) {
+    const thisRoom = room;
+    let thisPeer;
+    let opened = false;
     try {
-        peer = new Peer(peerId, PEER_CONFIG);
-
-        peer.on('open', (id) => {
-            updateConnectionStatus('Ready! Waiting for device to scan...', 'blue');
-            generateHostQR(currentPin);
-            showToast(`Room PIN created: ${currentPin}`, 'key');
-        });
-
-        peer.on('connection', (conn) => {
-            setupConnectionHandlers(conn);
-        });
-
-        peer.on('error', (err) => {
-            if (err.type === 'unavailable-id') {
-                // Pin collision, retry with new pin
-                startHostMode();
-            } else {
-                showToast(`P2P notice: ${err.type}`, 'warning');
-            }
-        });
+        // The same token lets this device take its own PIN back right after a refresh
+        thisPeer = peer = new Peer('pyshare-v4-' + room.pin, { ...PEER_CONFIG, token: room.token });
     } catch (e) {
         showToast('WebRTC initialization failed', 'error');
+        return;
     }
+    const current = () => peer === thisPeer && room === thisRoom;
+
+    thisPeer.on('open', () => {
+        if (!current()) return;
+        brokerRetries = 0;
+        updateHostStatus();
+        if (opened) return;   // only re-registered after a short drop
+        opened = true;
+        if (!resumed) {
+            showToast(`Room PIN created: ${currentPin}`, 'key');
+        } else if (room.sharedCount) {
+            showToast('Your room is open again. Add your shared files once more: browsers drop them on a refresh.', 'info');
+        } else {
+            showToast('Your room is open again', 'success');
+        }
+    });
+
+    thisPeer.on('connection', (conn) => {
+        if (current()) setupConnectionHandlers(conn);
+    });
+
+    thisPeer.on('disconnected', () => { if (current()) reconnectBroker(thisPeer); });
+
+    thisPeer.on('error', (err) => {
+        if (!current()) return;
+        const type = err && err.type;
+        if (type === 'unavailable-id') {
+            if (opened) return reconnectBroker(thisPeer);
+            if (resumed && idTries < 4) {   // the service may hold the PIN for a moment after a lost connection
+                setTimeout(() => { if (current()) openHostPeer(true, idTries + 1); }, 2500);
+                return;
+            }
+            // PIN collision: use a new one
+            if (resumed) showToast('Your old PIN is in use by someone else, so here is a new one', 'warning');
+            forgetRoom(room);
+            startHostMode();
+        } else if (['network', 'server-error', 'socket-error', 'socket-closed', 'disconnected'].includes(type)) {
+            reconnectBroker(thisPeer);
+        } else {
+            showToast(`P2P notice: ${type}`, 'warning');
+        }
+    });
+}
+
+function reconnectBroker(p, now = false) {
+    clearTimeout(brokerTimer);
+    if (peer !== p) return;
+    updateHostStatus();
+    brokerTimer = setTimeout(() => {
+        if (peer !== p) return;
+        brokerRetries++;   // counted here: PeerJS reports one drop as two events
+        if (p.destroyed) openHostPeer(true);
+        else if (p.disconnected) { try { p.reconnect(); } catch (e) { reconnectBroker(p); } }
+    }, now ? 0 : Math.min(1000 * 2 ** brokerRetries, 15000));
+}
+
+function updateHostStatus() {
+    const live = activeConnections.filter(c => c._approved);
+    if (live.length) updateConnectionStatus(live.length === 1 ? `Connected to ${live[0]._peerName || 'device'}!` : `${live.length} devices connected`, 'green');
+    else if (peer && peer.disconnected) updateConnectionStatus('No internet connection. Reconnecting…', 'yellow');
+    else updateConnectionStatus('Ready! Waiting for device to scan...', 'blue');
 }
 
 // PyShare-styled QR as inline SVG, the same look as the Host screen QR the server draws
@@ -231,23 +317,35 @@ function startJoinMode(roomPin = null) {
 
 // Connect to Host Peer via PIN
 function connectToHost(pin) {
-    document.getElementById('screenKeypad').style.display = 'none';
-    document.getElementById('screenClient').style.display = 'flex';
+    showScreen('screenClient');
     updateClientStatus('Connecting to peer...', 'yellow');
     joinPin = pin;
+    // This device was in this room before: the host can let it in without asking again
+    const last = loadLastRoom();
+    room = last && last.role === 'guest' && last.pin === pin && last.rid ? last : null;
+    stopRejoin();
+    guestDeviceList = [];
     resetChat();
-    setChatEntryVisible(true);
+    setRoomEntriesVisible(true);
+    renderDevices();
     showJoinState('connecting');
+    dialHost(15000);
+}
 
-    const targetPeerId = 'pyshare-v4-' + pin;
-
+function dialHost(timeoutMs) {
+    const failed = (detail) => {
+        if (rejoin) return rejoinFailed();
+        updateClientStatus('Connection failed. Check PIN.', 'red');
+        leaveRoom();
+        showJoinState('failed', detail);
+    };
     try {
         const thisPeer = new Peer(PEER_CONFIG);
         peer = thisPeer;
 
         thisPeer.on('open', () => {
-            if (peer !== thisPeer) return;   // left or retried meanwhile
-            const conn = thisPeer.connect(targetPeerId, {
+            if (peer !== thisPeer || joinConn) return;   // left or retried meanwhile
+            const conn = thisPeer.connect('pyshare-v4-' + joinPin, {
                 reliable: true
             });
             joinConn = conn;
@@ -256,21 +354,235 @@ function connectToHost(pin) {
 
         thisPeer.on('error', (err) => {
             if (peer !== thisPeer) return;
-            updateClientStatus('Connection failed. Check PIN.', 'red');
-            leaveRoom();
-            showJoinState('failed', joinErrorText(err));
+            // Once the two devices are linked directly, the connection service is no longer needed:
+            // losing it must not end a working connection
+            if (joinConn && joinConn.open) return;
+            failed(joinErrorText(err));
         });
 
         // No answer at all (e.g. the room's device is offline): don't spin forever
         joinTimers.push(setTimeout(() => {
-            if (peer !== thisPeer || joinState !== 'connecting') return;
-            updateClientStatus('Connection failed. Check PIN.', 'red');
-            leaveRoom();
-            showJoinState('failed', `No answer from room ${pin}. Check the PIN, and that the host still has the room open.`);
-        }, 15000));
+            if (peer !== thisPeer || (joinConn && joinConn.open)) return;
+            failed(`No answer from room ${joinPin}. Check the PIN, and that the host still has the room open.`);
+        }, timeoutMs));
     } catch (e) {
+        stopRejoin();
         showJoinState('failed', "This browser can't make direct connections. Try Chrome, Edge or Safari.");
     }
+}
+
+// --- COMING BACK INTO A ROOM (guest): after a refresh, a lost connection, or a phone that slept ---
+const REJOIN_FOR = 3 * 60 * 1000;
+let rejoin = null;   // { tries, until, timer } while trying to get back in
+
+function stopRejoin() {
+    if (rejoin) clearTimeout(rejoin.timer);
+    rejoin = null;
+}
+
+function startRejoin(showCard) {
+    stopRejoin();
+    rejoin = { tries: 0, until: Date.now() + REJOIN_FOR, timer: null };
+    joinPin = room.pin;
+    updateClientStatus(`Reconnecting to ${room.hostName || 'the host'}…`, 'yellow');
+    renderDevices();
+    if (showCard) showJoinState('reconnecting');
+    tryRejoin();
+}
+
+function tryRejoin() {
+    clearTimeout(rejoin.timer);
+    rejoin.timer = null;
+    leaveRoom();
+    dialHost(8000);
+}
+
+function rejoinFailed() {
+    leaveRoom();
+    if (Date.now() > rejoin.until) {
+        stopRejoin();
+        updateClientStatus('Disconnected from Host', 'red');
+        showJoinState('disconnected', 'The host is not answering. It may be closed or offline.');
+        return;
+    }
+    if (joinState === 'reconnecting' && rejoin.tries >= 1) showJoinState('reconnecting', 'The host is not online right now. Trying again…');
+    rejoin.timer = setTimeout(tryRejoin, Math.min(700 * 1.6 ** rejoin.tries++, 6000));
+}
+
+// Reopen a saved room: straight away after a refresh, or from the "Continue" card on the start screen
+async function resumeRoom(saved) {
+    if (!(await claimRoom(saved))) {
+        showToast('This room is already open in another tab', 'warning');
+        return;
+    }
+    if (saved.role === 'host') {
+        openHostRoom(saved, true);
+        return;
+    }
+    isHost = false;
+    room = saved;
+    showScreen('screenClient');
+    resetChat(room.chat);
+    setRoomEntriesVisible(true);
+    startRejoin(true);
+}
+
+// The page is visible or online again: don't wait for the next retry
+function wakeConnection() {
+    if (!room || document.visibilityState === 'hidden') return;
+    if (isHost) {
+        if (peer && peer.disconnected) reconnectBroker(peer, true);
+    } else if (rejoin) {
+        rejoin.until = Date.now() + REJOIN_FOR;
+        if (rejoin.timer) tryRejoin();
+    } else if (room.rid && joinState === 'disconnected') {
+        startRejoin(true);
+    }
+}
+document.addEventListener('visibilitychange', wakeConnection);
+window.addEventListener('online', wakeConnection);
+
+// Leaving on purpose: forget the room, so it isn't reopened on the next visit
+function quitRoom() {
+    stopRejoin();
+    leaveRoom();
+    if (room) forgetRoom(room);
+    room = null;
+    guestDeviceList = [];
+    releaseRoom();
+    history.replaceState(null, '', location.pathname);   // an old ?room= link must not rejoin on a refresh
+}
+
+let leavingOnPurpose = false;
+async function confirmLeaveRoom() {
+    const sure = await showPyShareConfirm(isHost
+        ? { title: 'Close this room?', message: 'Every device is disconnected and this PIN stops working.', confirmText: 'Close Room', cancelText: 'Stay', isDanger: true }
+        : { title: 'Leave this room?', message: 'To come back you need the PIN again.', confirmText: 'Leave Room', cancelText: 'Stay', isDanger: true });
+    if (!sure) return;
+    leavingOnPurpose = true;
+    activeConnections.forEach(c => { try { c.send({ type: isHost ? 'room_closed' : 'left' }); } catch (e) {} });
+    const left = room;
+    room = null;             // nothing may save it again
+    if (left) forgetRoom(left);
+    setTimeout(() => location.replace(location.pathname), 300);   // let the message go out first
+}
+
+// A refresh in the middle of a transfer loses it: ask first
+window.addEventListener('beforeunload', (e) => {
+    if (leavingOnPurpose || !document.querySelector('#queueItemsList .queue-cancel-btn')) return;
+    e.preventDefault();
+    e.returnValue = '';
+});
+
+// --- KEEPING THE CONNECTION HONEST ---
+// A phone that sleeps or changes network leaves a connection that looks open but delivers nothing.
+// Both sides ping; when nothing at all has arrived for a while the connection is closed, and the guest reconnects.
+const PING_EVERY = 4000;
+const DEAD_AFTER = 16000;
+let lastPingTick = Date.now();
+let lastRoomSave = Date.now();
+
+setInterval(() => {
+    const now = Date.now();
+    const slept = now - lastPingTick > 3 * PING_EVERY;   // this page was paused: give the other side a chance to answer
+    lastPingTick = now;
+    activeConnections.slice().forEach(c => {
+        if (!(c._v >= 2)) return;
+        if (slept) c._lastRx = Math.max(c._lastRx, now - DEAD_AFTER / 2);
+        if (now - c._lastRx > DEAD_AFTER) {
+            try { c.close(); } catch (e) {}
+            return;
+        }
+        try { c.send({ type: 'ping' }); } catch (e) {}
+    });
+    if (room && activeConnections.length && now - lastRoomSave > 60000) {
+        lastRoomSave = now;
+        persistRoom();   // keeps the saved room from expiring while it's in use
+    }
+}, PING_EVERY);
+
+// --- DEVICES IN THE ROOM ---
+const DEVICE_ICONS = {
+    phone: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>',
+    pc: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
+};
+
+const connOf = (rid) => activeConnections.find(c => c._rid === rid && c._approved);
+
+// Host: everyone it accepted, whether or not they're online right now
+function hostDevices() {
+    const known = ((room && room.devices) || []).map(d => ({ rid: d.rid, name: d.name, kind: d.kind, online: !!connOf(d.rid) }));
+    // Devices on an older version can't come back by themselves, so they're listed only while connected
+    const older = activeConnections.filter(c => c._approved && !known.some(d => d.rid === c._rid))
+        .map(c => ({ rid: c._rid, name: c._peerName, kind: c._peerKind, online: true }));
+    return [...known, ...older].sort((a, b) => b.online - a.online);
+}
+
+function broadcastDevices() {
+    if (!isHost) return;
+    const list = hostDevices();
+    activeConnections.forEach(c => {
+        if (!c._approved || !(c._v >= 2)) return;
+        const devices = [{ name: deviceDisplayName(), kind: describeThisDevice(), host: true, online: true },
+            ...list.map(d => ({ name: d.name, kind: d.kind, online: d.online, you: d.rid === c._rid }))];
+        try { c.send({ type: 'devices', devices }); } catch (e) {}
+    });
+}
+
+function devicesChanged() {
+    renderDevices();
+    broadcastDevices();
+}
+
+function renderDevices() {
+    const list = document.getElementById(isHost ? 'hostDeviceList' : 'clientDeviceList');
+    const count = document.getElementById(isHost ? 'hostDeviceCount' : 'clientDeviceCount');
+    if (!list) return;
+    const connected = activeConnections.some(c => c._approved);
+    let devices;
+    if (isHost) {
+        devices = hostDevices();
+    } else {
+        // An older host doesn't announce devices: show the two we know about
+        devices = guestDeviceList.length ? guestDeviceList
+            : connected ? [{ name: activeConnections[0]._peerName || 'Host', host: true, online: true }, { name: deviceDisplayName(), kind: describeThisDevice(), online: true, you: true }] : [];
+        if (!connected) devices = devices.map(d => ({ ...d, online: !!d.you }));
+    }
+    if (count) count.textContent = String(devices.filter(d => d.online).length);
+    if (!devices.length) {
+        list.innerHTML = `<li class="device-empty">${isHost ? 'No devices yet. They show up here when they join.' : 'Not connected yet'}</li>`;
+        return;
+    }
+    list.innerHTML = devices.map(d => {
+        const status = d.online ? (d.host ? 'Host' : d.you ? 'This device' : 'Connected') : (rejoin && d.host ? 'Reconnecting…' : 'Offline');
+        const remove = isHost
+            ? `<button type="button" class="queue-cancel-btn" data-action="removeDevice" data-rid="${escapeHtml(d.rid)}" title="Remove" aria-label="Remove ${escapeHtml(d.name)}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>` : '';
+        return `<li class="device-row${d.online ? '' : ' is-offline'}">
+            <span class="device-icon">${/iPhone|iPad|Android|Phone/i.test(`${d.kind || ''} ${d.name || ''}`) ? DEVICE_ICONS.phone : DEVICE_ICONS.pc}</span>
+            <span class="device-name" title="${escapeHtml(d.kind || d.name || '')}">${escapeHtml(d.name || 'Device')}</span>
+            <span class="device-status">${status}</span>${remove}</li>`;
+    }).join('');
+}
+
+async function removeDevice(rid) {
+    const device = hostDevices().find(d => d.rid === rid);
+    if (!device) return;
+    const sure = await showPyShareConfirm({ title: 'Remove device?', message: `${device.name} is disconnected and needs your approval to join again.`,
+        confirmText: 'Remove', cancelText: 'Keep', isDanger: true });
+    if (!sure || !room) return;
+    room.devices = room.devices.filter(d => d.rid !== rid);
+    const conn = connOf(rid);
+    if (conn) {
+        conn._removed = true;
+        try { conn.send({ type: 'removed' }); } catch (e) {}
+        setTimeout(() => { try { conn.close(); } catch (e) {} }, 400);
+        conn._approved = false;
+        activeConnections = activeConnections.filter(c => c !== conn);
+    }
+    persistRoom();
+    devicesChanged();
+    updateHostStatus();
+    showToast(`Removed ${device.name}`, 'success');
 }
 
 // --- JOINING A ROOM: full-screen status card on the guest device ---
@@ -306,14 +618,23 @@ function showJoinState(state, detail = '') {
     joinState = state;
     const views = {
         connecting: { icon: 'link', title: `Connecting to room ${joinPin}…`, text: 'Looking for the host device. Keep this page open.', secondary: ['Cancel', 'joinCancel'] },
+        reconnecting: { icon: 'link', title: `Reconnecting to ${(room && room.hostName) || `room ${joinPin}`}…`, text: detail || 'Getting you back into the room. No PIN needed.',
+            secondary: ['Cancel', 'joinBackToStart'] },
+        forgotten: { icon: 'stop', title: `Room ${joinPin} doesn't know this device`, text: 'The host opened a new room or removed this device. You can ask to join again.',
+            primary: ['Ask to join', 'joinAgain'], secondary: ['Back to start', 'joinBackToStart'] },
+        closed: { icon: 'unplug', title: 'The host closed the room', text: 'Files you already received are still on this page.',
+            primary: ['Back to start', 'joinBackToStart'], secondary: ['Stay here', 'joinStay'] },
+        removed: { icon: 'stop', title: 'The host removed this device', text: 'Files you already received are still on this page.',
+            primary: ['Back to start', 'joinBackToStart'], secondary: ['Stay here', 'joinStay'] },
         waiting: { icon: 'wait', title: 'Waiting for the host to accept',
             text: detail || `The host sees “${deviceDisplayName()}” and needs to tap Allow.`, secondary: ['Cancel', 'joinCancel'] },
         declined: { icon: 'stop', title: 'The host declined', text: 'Ask them to try again, or join a different room.',
             primary: ['Try again', 'joinRetry'], secondary: ['Enter another PIN', 'joinNewPin'] },
         failed: { icon: 'stop', title: `Couldn't reach room ${joinPin}`, text: detail || 'Check the PIN, and that the host still has the room open.',
             primary: ['Try again', 'joinRetry'], secondary: ['Enter another PIN', 'joinNewPin'] },
-        disconnected: { icon: 'unplug', title: 'The host disconnected', text: 'Files you already received are still on this page.',
-            primary: ['Back to start', 'joinBackToStart'], secondary: ['Stay here', 'joinStay'] },
+        disconnected: { icon: 'unplug', title: 'The host disconnected', text: detail || 'Files you already received are still on this page.',
+            primary: room && room.rid ? ['Reconnect', 'joinRetry'] : ['Back to start', 'joinBackToStart'],
+            secondary: room && room.rid ? ['Back to start', 'joinBackToStart'] : ['Stay here', 'joinStay'] },
     };
     const view = views[state];
     overlay.querySelector('.join-card').dataset.state = state;
@@ -355,9 +676,8 @@ function leaveRoom() {
 
 function showKeypadAgain() {
     hideJoinOverlay();
-    setChatEntryVisible(false);
-    document.getElementById('screenClient').style.display = 'none';
-    document.getElementById('screenKeypad').style.display = 'flex';
+    setRoomEntriesVisible(false);
+    showScreen('screenKeypad');
     keypadClear();
     // A scanned link (?room=1234) must not auto-join again on reload
     if (new URLSearchParams(location.search).has('room')) history.replaceState(null, '', location.pathname);
@@ -413,6 +733,8 @@ async function promptDeviceName() {
         else localStorage.removeItem(DEVICE_NAME_KEY);
     } catch (e) {}
     renderDeviceName();
+    if (isHost) devicesChanged();
+    else activeConnections.forEach(c => { try { c.send({ type: 'rename', name: deviceDisplayName() }); } catch (e) {} });
     showToast(`This device is now "${deviceDisplayName()}"`, 'success');
 }
 window.promptDeviceName = promptDeviceName;
@@ -435,16 +757,16 @@ function askHostToApprove(conn, deviceLabel) {
         if (!conn.open) return;
 
         if (allowed) {
-            conn._approved = true;
-            if (!activeConnections.includes(conn)) activeConnections.push(conn);
-            try { conn.send({ type: 'join_accepted', name: deviceDisplayName() }); } catch (e) {}
-            updateConnectionStatus(`Connected to ${conn._peerName || 'device'}!`, 'green');
-            document.getElementById('hostConnectedBadge').style.display = 'flex';
+            const device = { rid: randomKey(), hostKey: randomKey(), guestKey: randomKey(), name: conn._peerName || 'Device', kind: conn._peerKind || '' };
+            if (conn._v >= 2 && room) {
+                // The same device joining afresh (e.g. its browser data was cleared) replaces its old entry
+                room.devices = room.devices.filter(d => connOf(d.rid) || d.name !== device.name || d.kind !== device.kind);
+                room.devices = [...room.devices, device].slice(-MAX_DEVICES);
+            }
+            acceptDevice(conn, device);
             showToast('Peer connected! Ready to transfer.', 'success');
-            syncSharedFilesToPeer(conn);  // Send the current shared-files catalog
-            sendChatHistory(conn);        // ...and the chat so far
-            renderChat();
         } else {
+            updateHostStatus();
             try { conn.send({ type: 'join_declined' }); } catch (e) {}
             setTimeout(() => { try { conn.close(); } catch (e) {} }, 400);
             showToast(`Declined ${label}`, 'error');
@@ -452,14 +774,117 @@ function askHostToApprove(conn, deviceLabel) {
     });
 }
 
+// Host: let a device in, either just approved or recognised from before
+function acceptDevice(conn, device) {
+    // Its previous connection (before a refresh) may still look open
+    activeConnections.filter(c => c !== conn && c._rid === device.rid).forEach(c => {
+        c._replaced = true;
+        try { c.close(); } catch (e) {}
+    });
+    conn._approved = true;
+    conn._rid = device.rid;
+    conn._lastRx = Date.now();
+    if (!activeConnections.includes(conn)) activeConnections.push(conn);
+    try {
+        conn.send({ type: 'join_accepted', name: deviceDisplayName(), v: PROTOCOL, now: Date.now(),
+            rid: device.rid, hostKey: device.hostKey, guestKey: device.guestKey });
+    } catch (e) {}
+    syncSharedFilesToPeer(conn);  // Send the current shared-files catalog
+    sendChatHistory(conn);        // ...and the chat so far
+    updateHostStatus();
+    renderChat();
+    persistRoom();
+    devicesChanged();
+}
+
+// Host: a device that was in this room before wants back in
+function handleResume(conn, data) {
+    const device = room && room.devices.find(d => d.rid === conn._resumeId);
+    if (data.type === 'resume_proof') {
+        if (!device || data.key !== device.guestKey) { try { conn.close(); } catch (e) {} return; }
+        clearTimeout(conn._approvalTimer);
+        device.name = conn._peerName || device.name;
+        device.kind = conn._peerKind || device.kind;
+        acceptDevice(conn, device);
+        return;
+    }
+    clearTimeout(conn._approvalTimer);
+    if (device) {
+        try { conn.send({ type: 'resume_challenge', key: device.hostKey }); } catch (e) {}
+    } else {
+        conn._resumeId = null;
+        try { conn.send({ type: 'resume_unknown' }); } catch (e) {}   // it may then ask like a new device
+    }
+}
+
+function sendJoinRequest(conn, resume) {
+    const msg = { type: 'join_request', device: describeThisDevice(), name: getDeviceName(), v: PROTOCOL };
+    if (resume) msg.resume = resume;
+    try { conn.send(msg); } catch (e) {}
+}
+
+// Guest: the host's answers before we're in. Returns true when handled.
+function handleJoinAnswer(conn, data) {
+    const type = data && data.type;
+    if (type === 'resume_challenge' && room && data.key === room.hostKey) {
+        conn._hostVerified = true;
+        try { conn.send({ type: 'resume_proof', key: room.guestKey }); } catch (e) {}
+        return true;
+    }
+    if (type === 'resume_challenge' || type === 'resume_unknown') {
+        if (room) forgetRoom(room);
+        room = null;
+        if (rejoin) {
+            // Nobody typed a PIN this time, so don't walk into someone else's room by ourselves
+            stopRejoin();
+            leaveRoom();
+            updateClientStatus('Not connected', 'red');
+            showJoinState('forgotten');
+        } else {
+            sendJoinRequest(conn);
+        }
+        return true;
+    }
+    if (type === 'join_declined') {
+        conn._declined = true;
+        stopRejoin();
+        updateClientStatus('Host declined the connection', 'red');
+        clearJoinTimers();
+        showJoinState('declined');
+        return true;
+    }
+    if (rejoin && !conn._hostVerified) return true;   // not proven to be our host: ignore whatever it sends
+    return false;
+}
+
+function handleJoinAccepted(conn, data) {
+    conn._v = Number(data.v) || 1;
+    conn._lastRx = Date.now();
+    conn._rejoined = !!rejoin;
+    clockOffset = Number(data.now) ? Date.now() - data.now : 0;
+    const hostName = cleanDeviceName(data.name);
+    if (typeof data.rid === 'string' && data.hostKey && data.guestKey) {
+        const sameRoom = room && room.rid === data.rid;
+        room = { role: 'guest', pin: joinPin, rid: data.rid, hostKey: data.hostKey, guestKey: data.guestKey, hostName, ownIds: sameRoom ? room.ownIds : [] };
+        claimRoom(room);
+        persistRoom();
+    } else {
+        room = null;
+    }
+    markJoinedHost(conn, hostName);
+    resendPendingChat(conn);
+}
+
 function markJoinedHost(conn, hostName) {
+    stopRejoin();
     conn._approved = true;
     if (hostName) conn._peerName = hostName;
     if (!activeConnections.includes(conn)) activeConnections.push(conn);
     updateClientStatus(`Connected to ${hostName || 'Host'}!`, 'green');
     hideJoinOverlay();
     renderChat();
-    showToast(hostName ? `Connected to ${hostName}` : 'Connected! Ready to transfer.', 'success');
+    renderDevices();
+    showToast(conn._rejoined ? `Reconnected to ${hostName || 'the host'}` : hostName ? `Connected to ${hostName}` : 'Connected! Ready to transfer.', 'success');
 }
 
 // Setup DataChannel Event Handlers
@@ -472,9 +897,11 @@ function setupConnectionHandlers(conn) {
             // Guests introduce themselves right away; if one never does (older version), ask anyway.
             conn._approvalTimer = setTimeout(() => askHostToApprove(conn, null), 2500);
         } else {
-            updateClientStatus('Waiting for Host to accept...', 'yellow');
-            try { conn.send({ type: 'join_request', device: describeThisDevice(), name: getDeviceName() }); } catch (e) {}
-            if (conn === joinConn) {
+            if (!rejoin) updateClientStatus('Waiting for Host to accept...', 'yellow');
+            sendJoinRequest(conn, room && room.rid);
+            if (conn === joinConn && rejoin) {
+                joinTimers.push(setTimeout(() => { if (conn === joinConn && rejoin && !conn._approved) rejoinFailed(); }, 8000));
+            } else if (conn === joinConn) {
                 showJoinState('waiting');
                 joinTimers.push(setTimeout(() => {
                     if (joinState === 'waiting' && conn === joinConn) {
@@ -486,6 +913,7 @@ function setupConnectionHandlers(conn) {
     });
 
     conn.on('data', (data) => {
+        conn._lastRx = Date.now();
         if (isHost && !conn._approved) {
             // Until approved, the only thing a device may send is its introduction.
             if (data && data.type === 'join_request') {
@@ -493,21 +921,27 @@ function setupConnectionHandlers(conn) {
                 const name = cleanDeviceName(data.name);
                 const kind = cleanDeviceName(data.device);
                 conn._peerName = name || kind || 'device';
+                conn._peerKind = kind;
+                conn._v = Number(data.v) || 1;
+                if (typeof data.resume === 'string' && data.resume && !conn._approvalAsked) {
+                    conn._resumeId = data.resume;
+                    handleResume(conn, data);
+                    return;
+                }
                 askHostToApprove(conn, name && kind ? `${name} · ${kind}` : (name || kind));
+            } else if (data && data.type === 'resume_proof' && conn._resumeId) {
+                handleResume(conn, data);
             }
             return;
         }
         if (!isHost && !conn._approved) {
-            if (data && data.type === 'join_declined') {
-                conn._declined = true;
-                updateClientStatus('Host declined the connection', 'red');
-                clearJoinTimers();
-                showJoinState('declined');
+            if (conn !== joinConn || handleJoinAnswer(conn, data)) return;
+            if (data && data.type === 'join_accepted') {
+                handleJoinAccepted(conn, data);
                 return;
             }
-            // 'join_accepted', or any data from a host on an older version, means we're in.
-            markJoinedHost(conn, data && data.type === 'join_accepted' ? cleanDeviceName(data.name) : '');
-            if (data && data.type === 'join_accepted') return;
+            // Any data from a host on an older version means we're in.
+            markJoinedHost(conn, '');
         }
         handleIncomingData(data, conn);
     });
@@ -524,13 +958,19 @@ function setupConnectionHandlers(conn) {
         Object.keys(activeTransfers).forEach(id => { if (activeTransfers[id].conn === conn) dropIncoming(id, 'error', 'Disconnected'); });
 
         if (isHost) {
-            if (activeConnections.length === 0) {
-                updateConnectionStatus('Ready! Waiting for device to scan...', 'blue');
-                document.getElementById('hostConnectedBadge').style.display = 'none';
-            }
-            if (wasApproved) showToast('Peer disconnected', 'warning');
+            updateHostStatus();
+            devicesChanged();
+            if (!wasApproved || conn._replaced || conn._removed) return;
+            const gone = () => showToast(conn._v >= 2 ? `${conn._peerName} disconnected` : 'Peer disconnected', 'warning');
+            // A refresh or a short drop comes back by itself: only mention it when it doesn't
+            if (conn._v >= 2 && !conn._left) setTimeout(() => { if (room && !connOf(conn._rid)) gone(); }, 12000);
+            else gone();
         } else {
-            if (!conn._declined && !conn._leaving) {
+            if (conn === joinConn && !conn._declined && !conn._leaving && room && room.rid && (wasApproved || rejoin)) {
+                // Lost the host without anyone leaving: get back in by ourselves
+                if (rejoin) rejoinFailed();
+                else startRejoin(false);
+            } else if (!conn._declined && !conn._leaving) {
                 updateClientStatus('Disconnected from Host', 'red');
                 if (conn === joinConn) {
                     clearJoinTimers();
@@ -539,6 +979,7 @@ function setupConnectionHandlers(conn) {
                 }
             }
             [...pendingFileRequests].forEach(id => dropIncoming(id, 'error', 'Disconnected'));
+            renderDevices();
         }
     });
 
@@ -591,6 +1032,40 @@ async function handleIncomingData(msg, conn) {
     }
 
     if (!msg || !msg.type) return;
+
+    // 0. Room messages
+    if (msg.type === 'ping') return;   // only keeps conn._lastRx fresh
+    if (msg.type === 'devices' && !isHost) {
+        guestDeviceList = (Array.isArray(msg.devices) ? msg.devices.slice(0, MAX_DEVICES + 1) : []).map(d => ({
+            name: cleanDeviceName(d && d.name), kind: cleanDeviceName(d && d.kind), host: !!(d && d.host), you: !!(d && d.you), online: !!(d && d.online) }));
+        renderDevices();
+        return;
+    }
+    if (msg.type === 'rename') {
+        const name = cleanDeviceName(msg.name);
+        if (!isHost || !name) return;
+        conn._peerName = name;
+        const device = room && room.devices.find(d => d.rid === conn._rid);
+        if (device) device.name = name;
+        persistRoom();
+        updateHostStatus();
+        devicesChanged();
+        return;
+    }
+    if (msg.type === 'left' && isHost) {   // left on purpose: it has forgotten its key
+        conn._left = true;
+        if (room) room.devices = room.devices.filter(d => d.rid !== conn._rid);
+        persistRoom();
+        conn.close();
+        return;
+    }
+    if ((msg.type === 'room_closed' || msg.type === 'removed') && !isHost) {
+        quitRoom();
+        updateClientStatus('Disconnected from Host', 'red');
+        renderDevices();
+        showJoinState(msg.type === 'removed' ? 'removed' : 'closed');
+        return;
+    }
 
     // 1. File Metadata Arrival
     if (msg.type === 'file_start') {
@@ -730,8 +1205,10 @@ async function handleIncomingData(msg, conn) {
         receiveChatMessage(msg, conn);
     }
     else if (msg.type === 'chat_history' && !isHost) {
-        (Array.isArray(msg.messages) ? msg.messages.slice(-MAX_CHAT_MESSAGES) : []).forEach(m => addChatMessage(normalizeChat(m, conn)));
-        renderChat();
+        receiveChatHistory(msg, conn);
+    }
+    else if (msg.type === 'chat_ack') {
+        confirmChat(msg.ids);
     }
 }
 
@@ -789,6 +1266,7 @@ function sendFiles(files) {
                 file: file
             });
             renderHostSharedFilesUI();
+            if (room) { room.sharedCount = sharedFilesList.length; persistRoom(); }
 
             // Sync updated catalog to all connected peers
             if (activeConnections.length > 0) {
@@ -914,7 +1392,7 @@ async function streamFileToConnectionAsync(file, conn, fileId) {
 
     if (totalSize === 0) {
         conn.send({ type: 'file_end', id: fileId });
-        markQueueDone(fileId);
+        if (!isSendingAnywhere(fileId, conn)) markQueueDone(fileId);
         showToast(`Sent: ${file.name}`, 'success');
         return;
     }
@@ -953,7 +1431,7 @@ async function streamFileToConnectionAsync(file, conn, fileId) {
 
             subOffset = chunkEnd;
             offset += chunkSlice.byteLength;
-            updateQueueProgress(fileId, offset, totalSize);
+            updateQueueProgress(fileId, offset, totalSize, conn);
         }
     }
 
@@ -961,7 +1439,7 @@ async function streamFileToConnectionAsync(file, conn, fileId) {
         type: 'file_end',
         id: fileId
     });
-    markQueueDone(fileId);
+    if (!isSendingAnywhere(fileId, conn)) markQueueDone(fileId);   // another device may still be getting it
     showToast(`Sent: ${file.name}`, 'success');
 }
 
@@ -1146,18 +1624,21 @@ function cancelAllTransfers() {
 
 // --- FLOATING QUEUE & PROGRESS UI ---
 function showFloatingQueue() {
-    const drawer = document.getElementById('floatingQueue');
-    if (drawer) drawer.style.display = 'flex';
+    showQueue();
 }
 
+// One per row: how far it is and how fast it goes. Finished files stay counted until the whole batch is over,
+// so the overall % doesn't jump back.
+const meters = new Map();   // id -> { total, current, speed, waiting, done, byConn, ... }
+
 function renderQueueItem(id, filename, totalSize, direction, statusText = '') {
-    lastSpeedLoaded = 0;
-    lastSpeedCheck = Date.now();
     const list = document.getElementById('queueItemsList');
     if (!list) return;
 
     // Reuse the row if it exists (a waiting file that now starts)
     let el = document.getElementById('q_' + id);
+    const running = meters.get(id);
+    if (el && running && !running.waiting && !running.done && el.querySelector('.queue-cancel-btn')) return;   // the same file starts for a second device
     if (!el) {
         el = document.createElement('div');
         el.id = 'q_' + id;
@@ -1172,46 +1653,76 @@ function renderQueueItem(id, filename, totalSize, direction, statusText = '') {
         ids: { status: 'q_status_' + id, bar: 'q_bar_' + id, cancel: 'q_cancel_' + id },
         cancel: { action: 'cancelTransfer', data: { 'transfer-id': id, direction } },
     });
+    if (running) clearTimeout(running.trail);
+    meters.set(id, { total: totalSize || 0, current: 0, speed: 0, waiting: !!statusText, done: false, byConn: new Map(),
+        at: Date.now(), atBytes: 0, painted: 0, trail: null });
     updateCancelAll();
+    updateQueueHeader();
 }
 
 function updateCancelAll() {
     setCancelAllVisible(!!document.querySelector('#queueItemsList .queue-cancel-btn'));
 }
 
-let lastQueueProgressUpdate = 0;
-let queueProgressTrail = null;
-function updateQueueProgress(id, current, total) {
-    clearTimeout(queueProgressTrail);
-    if (current < total && Date.now() - lastQueueProgressUpdate < 100) {
+const timeLeft = (bytes, speed) => (speed > 0 && bytes > 0 ? `${formatEta(Math.max(1, Math.round(bytes / speed)))} left` : '');
+
+function updateQueueProgress(id, current, total, conn = null) {
+    const m = meters.get(id);
+    if (!m || m.done) return;
+    // The host may send one file to several devices at once: the row shows all of them together
+    m.byConn.set(conn, current);
+    m.current = [...m.byConn.values()].reduce((a, b) => a + b, 0);
+    m.total = total * m.byConn.size;
+
+    const now = Date.now();
+    if (now - m.at >= 500) {
+        const speed = Math.max(0, m.current - m.atBytes) / ((now - m.at) / 1000);
+        m.speed = m.speed > 0 ? 0.7 * m.speed + 0.3 * speed : speed;
+        m.at = now;
+        m.atBytes = m.current;
+    }
+
+    clearTimeout(m.trail);
+    if (m.current < m.total && now - m.painted < 100) {
         // Throttled: still show this value if nothing newer comes (otherwise a paused transfer shows an old %)
-        queueProgressTrail = setTimeout(() => updateQueueProgress(id, current, total), 120);
+        m.trail = setTimeout(() => paintQueueRow(id), 120);
         return;
     }
-    lastQueueProgressUpdate = Date.now();
+    paintQueueRow(id);
+}
+
+function paintQueueRow(id) {
+    const m = meters.get(id);
     const row = document.getElementById('q_' + id);
-    if (!row || row.matches('.is-done, .is-cancelled, .is-error')) return;   // finished rows keep their final text
+    if (!m || !row || row.matches('.is-done, .is-cancelled, .is-error')) return;   // finished rows keep their final text
+    m.painted = Date.now();
+    const pct = m.total ? Math.min(100, Math.round((m.current / m.total) * 100)) : 100;
     const bar = document.getElementById('q_bar_' + id);
     const status = document.getElementById('q_status_' + id);
-    const speedEl = document.getElementById('queueSpeed');
-
-    const pct = Math.min(100, Math.round((current / total) * 100));
     if (bar) bar.style.width = pct + '%';
-    if (status) status.innerText = `${pct}% • ${formatSize(current)}`;
+    const left = timeLeft(m.total - m.current, m.speed);
+    if (status) status.innerText = `${pct}% • ${left || formatSize(m.current)}`;   // the speed is in the header
+    updateQueueHeader();
+}
 
-    // Speed calculation
-    const now = Date.now();
-    const timeDiff = (now - lastSpeedCheck) / 1000;
-    if (timeDiff >= 0.5 && speedEl) {
-        if (current < lastSpeedLoaded) {
-            lastSpeedLoaded = 0;
-        }
-        const bytesDiff = current - lastSpeedLoaded;
-        const speed = bytesDiff / timeDiff;
-        speedEl.innerText = `${formatSize(Math.max(0, speed))}/s`;
-        lastSpeedCheck = now;
-        lastSpeedLoaded = current;
+// The whole batch: "45% • 00:20 left" and the combined speed. This is all the minimized bar shows.
+function updateQueueHeader() {
+    const statusEl = document.getElementById('queueOverallStatus');
+    const speedEl = document.getElementById('queueSpeed');
+    const all = [...meters.values()];
+    const active = all.filter(m => !m.done);
+    if (!active.length) {
+        if (statusEl) statusEl.innerText = 'Transfer Queue';
+        if (speedEl) speedEl.innerText = '';
+        return;
     }
+    const sum = (list, key) => list.reduce((n, m) => n + m[key], 0);
+    const total = sum(all, 'total');
+    const current = sum(all, 'current');
+    const speed = sum(active.filter(m => !m.waiting), 'speed');
+    const pct = total ? Math.min(99, Math.round((current / total) * 100)) : 0;
+    if (statusEl) statusEl.innerText = [`${pct}%`, timeLeft(total - current, speed)].filter(Boolean).join(' • ');
+    if (speedEl) speedEl.innerText = speed > 0 ? `${formatSize(speed)}/s` : '';
 }
 
 // A row's final state ('done', 'cancelled', 'error'); it leaves the list a moment later
@@ -1220,21 +1731,21 @@ function finishQueueItem(id, state, text) {
     if (!el) return;
     setQueueItemState(el, state, text);
 
-    // Reset speed calculation for subsequent transfers (the speed shows 0 only when nothing else is running)
-    lastSpeedLoaded = 0;
-    lastSpeedCheck = Date.now();
-    const speedEl = document.getElementById('queueSpeed');
-    if (speedEl && !document.querySelector('#queueItemsList .queue-cancel-btn')) speedEl.innerText = '0 B/s';
+    const m = meters.get(id);
+    if (m) {
+        clearTimeout(m.trail);
+        if (state === 'done') Object.assign(m, { done: true, waiting: false, current: m.total, speed: 0 });
+        else meters.delete(id);
+        if (![...meters.values()].some(x => !x.done)) meters.clear();   // batch over
+    }
+    updateQueueHeader();
     updateCancelAll();
 
     clearTimeout(el._removeTimer);
     el._removeTimer = setTimeout(() => {
         el.remove();
         const list = document.getElementById('queueItemsList');
-        if (list && list.children.length === 0) {
-            const drawer = document.getElementById('floatingQueue');
-            if (drawer) drawer.style.display = 'none';
-        }
+        if (list && list.children.length === 0) hideQueue();
         updateCancelAll();
     }, state === 'done' ? 2500 : 3500);
 }
@@ -1429,8 +1940,9 @@ function closePreview() {
 // The same chat as the app: bubbles, names, Copy, unread badge. Messages travel over the data channel.
 // With several guests the host passes each message on, and a device that joins gets the chat so far.
 const MAX_CHAT_MESSAGES = 30;
-let chatMessages = [];   // { id, text, sender, fromHost, ts, own }
+let chatMessages = [];   // { id, text, sender, fromHost, ts, own, pending }
 let chatUnread = 0;
+let clockOffset = 0;     // guest: this device's clock minus the host's
 
 function newChatId() {
     return 'm_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
@@ -1445,7 +1957,8 @@ function normalizeChat(raw, conn) {
         text: raw.text.slice(0, 5000),
         sender: cleanDeviceName(raw.sender) || (conn && conn._peerName) || (fromHost ? 'Host' : 'Device'),
         fromHost,
-        ts: Number(raw.ts) || Date.now(),
+        // The time it arrived here. The sender's clock can be minutes off, which put new messages above old ones.
+        ts: Date.now(),
         own: false,
     };
 }
@@ -1476,7 +1989,7 @@ function renderChat() {
     list.innerHTML = chatMessages.map(m => chatMessageHtml({
         text: m.text,
         sender: m.own ? 'You' : m.sender,
-        timeText: new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        timeText: m.pending ? 'Sending…' : new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         role: m.own ? 'self' : (m.fromHost ? 'host' : 'peer'),
     })).join('');
     list.scrollTop = list.scrollHeight;
@@ -1491,7 +2004,9 @@ function updateChatBadges() {
 
 function receiveChatMessage(raw, conn) {
     const m = normalizeChat(raw, conn);
-    if (!addChatMessage(m)) return;
+    if (m && conn._v >= 2) { try { conn.send({ type: 'chat_ack', ids: [m.id] }); } catch (e) {} }
+    if (!addChatMessage(m)) return;   // sent again because the first confirmation got lost
+    persistRoom();
     if (isHost) {
         // Pass it on to the other devices in the room
         const out = { type: 'chat', id: m.id, text: m.text, sender: m.sender, fromHost: false, ts: m.ts };
@@ -1517,20 +2032,61 @@ function sendChatHistory(conn) {
     try { conn.send({ type: 'chat_history', messages }); } catch (e) {}
 }
 
+// Guest: the conversation so far, with times on this device's clock
+function receiveChatHistory(msg, conn) {
+    const own = new Set((room && room.ownIds) || []);
+    let added = 0;
+    const list = (Array.isArray(msg.messages) ? msg.messages.slice(-MAX_CHAT_MESSAGES) : []).map(raw => {
+        const m = normalizeChat(raw, conn);
+        if (m) {
+            m.ts = Number(raw.ts) ? Math.min(Date.now(), raw.ts + clockOffset) : Date.now();
+            m.own = own.has(m.id);
+        }
+        return m;
+    }).filter(Boolean);
+    list.forEach(m => { if (addChatMessage(m) && !m.own) added++; });
+    if (conn._v >= 2 && list.length) { try { conn.send({ type: 'chat_ack', ids: list.map(m => m.id) }); } catch (e) {} }
+    persistRoom();
+    renderChat();
+    if (added && conn._rejoined && !isChatOpen()) {   // said while this device was away
+        chatUnread += added;
+        updateChatBadges();
+        showToast(`${added} new message${added > 1 ? 's' : ''}`, 'chat');
+    }
+}
+
+// The other side has these messages
+function confirmChat(ids) {
+    if (!Array.isArray(ids)) return;
+    let changed = false;
+    chatMessages.forEach(m => { if (m.pending && ids.includes(m.id)) { m.pending = false; changed = true; } });
+    if (changed) { persistRoom(); renderChat(); }
+}
+
+const chatPacket = (m) => ({ type: 'chat', id: m.id, text: m.text, sender: m.own ? deviceDisplayName() : m.sender, fromHost: m.own ? isHost : m.fromHost, ts: m.ts });
+
+// Guest: back in the room, so send what couldn't be delivered
+function resendPendingChat(conn) {
+    chatMessages.filter(m => m.own && m.pending).forEach(m => { try { conn.send(chatPacket(m)); } catch (e) {} });
+}
+
 function sendChat() {
     const input = document.getElementById('clipboardInput');
     const text = input ? input.value.trim() : '';
     if (!text) return;
     const targets = activeConnections.filter(c => c._approved);
-    if (!targets.length) {
+    // Nobody connected this second, but a device that can come back: it gets the message then
+    const later = !!room && (isHost ? room.devices.length > 0 : !!room.rid);
+    if (!targets.length && !later) {
         showToast('No device connected yet', 'warning');
         return;
     }
-    const m = { id: newChatId(), text: text.slice(0, 5000), sender: deviceDisplayName(), fromHost: isHost, ts: Date.now(), own: true };
+    const m = { id: newChatId(), text: text.slice(0, 5000), sender: deviceDisplayName(), fromHost: isHost, ts: Date.now(), own: true,
+        pending: !targets.length || targets.every(c => c._v >= 2) };
     addChatMessage(m);
-    const out = { type: 'chat', id: m.id, text: m.text, sender: m.sender, fromHost: m.fromHost, ts: m.ts };
-    targets.forEach(c => { try { c.send(out); } catch (e) {} });
+    targets.forEach(c => { try { c.send(chatPacket(m)); } catch (e) {} });
     input.value = '';
+    persistRoom();
     renderChat();
 }
 
@@ -1548,17 +2104,19 @@ function toggleChat(open) {
     }
 }
 
-// A new room starts with an empty chat
-function resetChat() {
-    chatMessages = [];
+// A new room starts with an empty chat; a reopened one gets its messages back
+function resetChat(saved = null) {
+    chatMessages = Array.isArray(saved) ? saved.slice(-MAX_CHAT_MESSAGES) : [];
     chatUnread = 0;
     updateChatBadges();
     renderChat();
 }
 
-// The chat buttons only make sense inside a room
-function setChatEntryVisible(visible) {
-    document.querySelectorAll('[data-chat-entry]').forEach(el => { el.hidden = !visible; });
+// The chat buttons and "Leave Room" only make sense inside a room
+function setRoomEntriesVisible(visible) {
+    document.querySelectorAll('[data-chat-entry], [data-room-entry]').forEach(el => { el.hidden = !visible; });
+    const leave = document.getElementById('leaveRoomText');
+    if (leave) leave.textContent = isHost ? 'Close Room' : 'Leave Room';
     if (!visible) toggleChat(false);
 }
 
@@ -1643,12 +2201,29 @@ window.addEventListener('DOMContentLoaded', () => {
     renderDeviceName();
     const params = new URLSearchParams(window.location.search);
     const roomParam = params.get('room');
+    const tabRoom = loadTabRoom();     // this tab was in a room before a refresh
+    const lastRoom = loadLastRoom();   // the last room on this device
     if (roomParam && roomParam.length === 4) {
-        startJoinMode(roomParam);
+        const known = [tabRoom, lastRoom].find(r => r && r.role === 'guest' && r.pin === roomParam && r.rid);
+        if (known) resumeRoom(known);
+        else startJoinMode(roomParam);
+    } else if (tabRoom) {
+        resumeRoom(tabRoom);
     } else if (params.get('mode') === 'host') {
         startHostMode();
+    } else if (lastRoom) {
+        showContinueCard(lastRoom);
     }
 });
+
+// Start screen: one tap back into the last room, instead of typing the PIN again
+function showContinueCard(last) {
+    const card = document.getElementById('continueCard');
+    if (!card) return;
+    document.getElementById('continueTitle').textContent = last.role === 'host' ? 'Reopen your room' : `Back to ${last.hostName || 'your room'}`;
+    document.getElementById('continueText').textContent = `Room ${last.pin} • no PIN needed`;
+    card.hidden = false;
+}
 
 // --- PAGE ACTIONS ---
 // Everything the markup can trigger (index.html data-action / data-change / data-submit / data-backdrop)
@@ -1669,16 +2244,21 @@ registerActions({
     copyShareLink: () => copyShareLink(),
     keypadDigit: (el) => keypadAdd(el.dataset.digit),
 
+    leaveRoom: () => { closeMenu(); confirmLeaveRoom(); },
+    removeDevice: (el) => removeDevice(el.dataset.rid),
+    continueRoom: () => { const last = loadLastRoom(); if (last) resumeRoom(last); },
+    forgetLastRoom: () => { forgetRoom(null); document.getElementById('continueCard').hidden = true; },
+
     // Join card (guest)
-    joinCancel: () => { leaveRoom(); showKeypadAgain(); },
-    joinNewPin: () => { leaveRoom(); showKeypadAgain(); },
-    joinRetry: () => { leaveRoom(); connectToHost(joinPin); },
+    joinCancel: () => { quitRoom(); showKeypadAgain(); },
+    joinNewPin: () => { quitRoom(); showKeypadAgain(); },
+    joinRetry: () => { if (joinState === 'disconnected' && room && room.rid) startRejoin(true); else { leaveRoom(); connectToHost(joinPin); } },
+    joinAgain: () => { leaveRoom(); connectToHost(joinPin); },
     joinBackToStart: () => {
-        leaveRoom();
+        quitRoom();
         hideJoinOverlay();
-        document.getElementById('screenClient').style.display = 'none';
-        document.getElementById('screenLanding').style.display = 'flex';
-        setChatEntryVisible(false);
+        showScreen('screenLanding');
+        setRoomEntriesVisible(false);
         keypadClear();   // "Join a Room" again must start with an empty PIN, not the old room's
         if (new URLSearchParams(location.search).has('room')) history.replaceState(null, '', location.pathname);
     },

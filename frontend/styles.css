@@ -1498,7 +1498,7 @@ body::after {
     border-radius: 16px;
     padding: 16px 20px;
     box-shadow: var(--shadow-card), 0 0 30px var(--glow-cyan);
-    z-index: 10000;
+    z-index: 900;   /* below the menu, dialogs and the chat: it used to cover the chat's message box */
     display: none;
     flex-direction: column;
     gap: 10px;
@@ -1517,6 +1517,9 @@ body::after {
         max-width: 440px;
     }
 }
+
+/* Room for the transfer panel (set by js/core/upload-queue.js), so it never hides a button for good */
+body { padding-bottom: var(--queue-space, 0px); }
 
 .floating-queue-header {
     display: flex;
@@ -1590,7 +1593,7 @@ html[data-pyshare-mode="app"] [data-pyshare-only="web"] {
 }
 
 @media (min-width: 641px) {
-    .floating-queue.minimized { width: 320px; }
+    .floating-queue.minimized { width: 372px; }
 }
 
 .floating-queue.minimized #queueItemsList { display: none; }
@@ -1679,8 +1682,7 @@ html[data-pyshare-mode="app"] [data-pyshare-only="web"] {
 }
 .queue-cancel-all-btn:hover,
 .queue-cancel-all-btn:focus-visible { background: rgba(244, 63, 94, 0.16); }
-.queue-cancel-all-btn[hidden],
-.floating-queue.minimized .queue-cancel-all-btn { display: none; }
+.queue-cancel-all-btn[hidden] { display: none; }
 
 
 /* --- Light Mode Component Accents & Refinements --- */

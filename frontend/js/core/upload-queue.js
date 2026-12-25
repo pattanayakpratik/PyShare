@@ -38,6 +38,37 @@ export function setCancelAllVisible(visible) {
     if (btn) btn.hidden = !visible;
 }
 
+// The panel never covers the page for good: the page keeps that much free space at the bottom (--queue-space,
+// see styles.css), and dialogs and the chat open above it.
+let queueSizeWatcher = null;
+function updateQueueSpace() {
+    const queue = document.getElementById('floatingQueue');
+    const box = queue && queue.style.display !== 'none' ? queue.getBoundingClientRect() : null;
+    const space = box && box.height ? Math.ceil(queue.offsetHeight + parseFloat(getComputedStyle(queue).bottom || 0) + 12) : 0;
+    document.documentElement.style.setProperty('--queue-space', space + 'px');
+}
+
+/** Show the queue. It starts as the small bar (progress, time left, Cancel all), so it doesn't pop up over the page. */
+export function showQueue() {
+    const queue = document.getElementById('floatingQueue');
+    if (!queue) return;
+    if (!queue.style.display || queue.style.display === 'none') {
+        queue.style.display = 'flex';
+        toggleUploadQueue(null, false);
+    }
+    if (!queueSizeWatcher && window.ResizeObserver) {
+        queueSizeWatcher = new ResizeObserver(updateQueueSpace);
+        queueSizeWatcher.observe(queue);
+    }
+    updateQueueSpace();
+}
+
+export function hideQueue() {
+    const queue = document.getElementById('floatingQueue');
+    if (queue) queue.style.display = 'none';
+    updateQueueSpace();
+}
+
 // "Minimize" folds the queue into a small bar that keeps showing status, overall progress and
 // speed; tapping the bar opens it again. (It used to hide the queue with no way to bring it back.)
 export function toggleUploadQueue(event, expand) {

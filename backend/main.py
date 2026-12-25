@@ -53,7 +53,7 @@ UPLOAD_DIR = ""    # Received from Clients (Client Uploads)
 DOWNLOAD_DIR = ""  # Shared by Host (Host Shared Files)
 ACTUAL_PORT = START_PORT
 zc = None
-APP_VERSION = "4.9.3"
+APP_VERSION = "5.0.0"
 DESKTOP_NOTIFY_HOOK = None
 LAST_UPDATE_CHECK = {"timestamp": 0, "data": None}
 
@@ -1758,6 +1758,15 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
         # Strictly reject directory traversal sequences
         if '..' in raw_clean or '\\' in raw_clean:
             self.send_error(400, "Bad Request")
+            return
+
+        # A phone that reopens its login link while still signed in goes straight in (no PIN again)
+        if raw_clean == 'login.html' and is_session_valid(self.get_session_token()):
+            self.send_response(302)
+            self.send_header("Location", "/client")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             return
 
         if not raw_clean.startswith(('view/', 'download/', 'api/')):
