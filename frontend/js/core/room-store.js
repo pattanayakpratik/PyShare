@@ -24,11 +24,11 @@ export const loadTabRoom = () => read(tab);
 /** The last room used on this device (any tab), or null. */
 export const loadLastRoom = () => read(device);
 
-/** Save the room. The chat stays in this tab only; it isn't left behind after the tab is closed. */
+/** Save the room. The chat and the activity stay in this tab only; they aren't left behind after the tab is closed. */
 export function saveRoom(room) {
     room.ts = Date.now();
     try { tab().setItem(KEY, JSON.stringify(room)); } catch (e) {}
-    try { device().setItem(KEY, JSON.stringify({ ...room, chat: undefined })); } catch (e) {}
+    try { device().setItem(KEY, JSON.stringify({ ...room, chat: undefined, activity: undefined })); } catch (e) {}
 }
 
 /** Forget the room (left on purpose, removed by the host, closed by the host). */
