@@ -141,6 +141,9 @@ export async function checkForUpdates(manual = false) {
 
 registerActions({ closeUpdateModal: () => closeUpdateModal() });
 
+// The desktop app's tray menu ("Check for Updates...") calls this from Python (backend/app_gui.py)
+window.checkForUpdates = checkForUpdates;
+
 // Background check only in the app, and only on pages whose menu offers updates
 // (not on phone guests' pages, which can't update the Host's app)
 setTimeout(async () => {
