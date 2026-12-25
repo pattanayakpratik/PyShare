@@ -90,6 +90,108 @@ jobs:
           done
           echo "✅ All static assets verified successfully!"
 
+  # The web version is deployed by Vercel. This job does the same for the Windows app: a pull request to main only
+  # builds and tries it, a merge into main also publishes it on GitHub Releases ("Check for Updates" and the
+  # download buttons then pick it up).
+  windows-app:
+    name: Windows App (build, try, release)
+    needs: validate-and-test
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-app-${{ github.ref }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # tags and history: the next version and the release notes come from them
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+
+      - name: Decide the Version
+        id: version
+        run: |
+          VERSION=$(python .github/scripts/app_release.py next)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ -z "$VERSION" ]; then
+            echo "The app has not changed since the last release: nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "App version: v$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build PyShare.exe
+        if: steps.version.outputs.version != ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python .github/scripts/app_release.py stamp "$VERSION"
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pyinstaller --clean --noconfirm backend/PyShare.spec
+
+      - name: Build the Installer
+        if: steps.version.outputs.version != ''
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --version=6.7.1 -y --no-progress }
+          & $iscc /Qp installer\pyshare_installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install It and Try It
+        if: steps.version.outputs.version != ''
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $dir = "$env:RUNNER_TEMP\PyShareInstalled"
+          $setup = Start-Process "dist\PyShare-Setup-v$env:VERSION.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dir`"" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { Write-Error "The installer failed with code $($setup.ExitCode)"; exit 1 }
+          python .github/scripts/smoke_test_app.py "$dir\PyShare.exe" $env:VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Pack the ZIP Files
+        if: steps.version.outputs.version != ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python -c "import zipfile; zipfile.ZipFile('dist/PyShare.zip', 'w', zipfile.ZIP_DEFLATED).write('dist/PyShare.exe', 'PyShare.exe')"
+          python .github/scripts/app_release.py zip "$VERSION"
+          python .github/scripts/app_release.py notes "$VERSION" > dist/notes.md
+          cat dist/notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the Trial Build
+        if: steps.version.outputs.version != '' && github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: PyShare-trial-v${{ steps.version.outputs.version }}
+          path: dist/PyShare-Setup-*.exe
+          retention-days: 7
+
+      - name: Publish the Release
+        if: steps.version.outputs.version != '' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # gh keeps it a draft until every file is uploaded, so "latest" never points to a release without its installer
+          gh release create "v$VERSION" \
+            "dist/PyShare-Setup-v$VERSION.exe" dist/PyShare.exe dist/PyShare.zip "dist/PyShare-v$VERSION-Universal.zip" \
+            --target "$GITHUB_SHA" --title "PyShare v$VERSION" --notes-file dist/notes.md --latest
+
   production-health-check:
     name: Verify Production Edge Deployment
     needs: validate-and-test
