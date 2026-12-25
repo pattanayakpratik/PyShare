@@ -21,6 +21,7 @@ import ctypes
 import re
 import unittest
 import tempfile
+import importlib.util
 import shutil
 
 # Ensure project root is in sys.path
@@ -126,7 +127,7 @@ class TestPyShareAllFeatures(unittest.TestCase):
             return tuple(int(p) for p in parts[:3]) if parts else (0, 0, 0)
 
         current = parse_version_tuple(main.APP_VERSION)
-        higher = parse_version_tuple("5.0.0")
+        higher = parse_version_tuple("99.0.0")
         lower = parse_version_tuple("4.0.0")
         same = parse_version_tuple(main.APP_VERSION)
 
@@ -1862,6 +1863,43 @@ class TestPyShareAllFeatures(unittest.TestCase):
         queue_css = re.search(r"\.floating-queue \{(.*?)\}", read("styles.css"), re.S).group(1)
         self.assertLess(int(re.search(r"z-index: (\d+)", queue_css).group(1)), 1000)
         print("  [PASS] Step 6.6: Web rooms survive a refresh and list their devices")
+
+    def test_43_app_release_version(self):
+        """Merging into main releases the app: the next version is worked out and written into every file that shows it."""
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        script = os.path.join(root, ".github", "scripts", "app_release.py")
+        spec = importlib.util.spec_from_file_location("app_release", script)
+        rel = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rel)
+
+        self.assertEqual(rel.next_version("5.0.0", "4.9.3", True), "5.0.0")   # planned version
+        self.assertEqual(rel.next_version("5.0.0", "5.0.0", True), "5.0.1")   # nobody raised it: still ships
+        self.assertEqual(rel.next_version("5.0.0", "5.0.9", True), "5.0.10")
+        self.assertEqual(rel.next_version("5.0.0", "5.0.0", False), "")       # nothing new in the app
+        self.assertEqual(rel.next_version("5.0.10", "5.0.9", False), "5.0.10")
+
+        version = main.APP_VERSION
+        for path in rel.VERSION_FILES:
+            text = rel.read(path)
+            self.assertEqual(rel.stamp_text(path, text, version), text, f"{path} has another version than APP_VERSION")
+            stamped = rel.stamp_text(path, text, "7.8.90")
+            self.assertIn("7.8.90", stamped)
+            self.assertNotIn(version, stamped, path)
+        print("  [PASS] Step 6.7: App release version is worked out and stamped everywhere")
+
+    def test_44_tray_menu_functions_exist_in_the_page(self):
+        """Functions the desktop app calls in its window must be global: ES module functions are not by themselves."""
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        with open(os.path.join(root, "backend", "app_gui.py"), encoding="utf-8") as f:
+            called = set(re.findall(r"typeof (\w+) === 'function'", f.read()))
+        self.assertIn("checkForUpdates", called)
+        scripts = ""
+        for name in (("host_scripts.js",), ("landing.js",), ("js", "core", "updates.js")):
+            with open(os.path.join(main.ASSET_DIR, *name), encoding="utf-8") as f:
+                scripts += f.read()
+        for name in called:
+            self.assertIn(f"window.{name} = {name};", scripts)
+        print("  [PASS] Step 6.8: The tray menu's Check for Updates reaches the page")
 
 
 if __name__ == "__main__":
