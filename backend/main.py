@@ -53,7 +53,7 @@ UPLOAD_DIR = ""    # Received from Clients (Client Uploads)
 DOWNLOAD_DIR = ""  # Shared by Host (Host Shared Files)
 ACTUAL_PORT = START_PORT
 zc = None
-APP_VERSION = "4.9.3"
+APP_VERSION = "5.0.0"
 DESKTOP_NOTIFY_HOOK = None
 LAST_UPDATE_CHECK = {"timestamp": 0, "data": None}
 
