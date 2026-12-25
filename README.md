@@ -22,7 +22,7 @@
 
 <br/>
 
-[🌐 **Open Web App (pyshare.vercel.app)**](https://pyshare.vercel.app) • [💾 **Download Windows Installer**](https://github.com/pattanayakpratik/PyShare/releases/download/v4.9.3/PyShare-Setup-v4.9.3.exe) • [⬇️ **Download Standalone EXE**](https://github.com/pattanayakpratik/PyShare/releases/download/v4.9.3/PyShare.exe) • [📦 **Download ZIP**](https://github.com/pattanayakpratik/PyShare/releases/download/v4.9.3/PyShare.zip) • [Two Ways to Use](#two-ways-to-use-pyshare) • [What's New](#whats-new) • [Key Features](#key-features) • [Architecture](#system-architecture) • [Usage Guide](#usage-guide)
+[🌐 **Open Web App (pyshare.vercel.app)**](https://pyshare.vercel.app) • [💾 **Download Windows Installer**](https://github.com/pattanayakpratik/PyShare/releases/latest) • [⬇️ **Download Standalone EXE**](https://github.com/pattanayakpratik/PyShare/releases/latest/download/PyShare.exe) • [📦 **Download ZIP**](https://github.com/pattanayakpratik/PyShare/releases/latest/download/PyShare.zip) • [Two Ways to Use](#two-ways-to-use-pyshare) • [What's New](#whats-new) • [Key Features](#key-features) • [Architecture](#system-architecture) • [Usage Guide](#usage-guide)
 
 </div>
 
@@ -56,10 +56,10 @@ PyShare is built around complete flexibility: **downloading an app is 100% optio
 
 **Windows Users:** Run PyShare directly as a single portable application — **zero Python setup required.**
 
-* **PyShare Setup (Windows Installer)** 👉 **[Download PyShare-Setup-v4.9.3.exe](https://github.com/pattanayakpratik/PyShare/releases/download/v4.9.3/PyShare-Setup-v4.9.3.exe)** *(Installs into Program Files, creates Start Menu & Desktop shortcuts, and registers in Windows Settings Installed Apps)*
-* **PyShare Portable (Standalone EXE)** 👉 **[Download PyShare.exe](https://github.com/pattanayakpratik/PyShare/releases/download/v4.9.3/PyShare.exe)**
-* **PyShare Portable (ZIP Archive)** 👉 **[Download PyShare.zip](https://github.com/pattanayakpratik/PyShare/releases/download/v4.9.3/PyShare.zip)**
-* **Cross-Platform Universal Package (macOS / Linux / Windows)** 👉 **[Download PyShare-v4.9.3-Universal.zip](https://github.com/pattanayakpratik/PyShare/releases/download/v4.9.3/PyShare-v4.9.3-Universal.zip)**
+* **PyShare Setup (Windows Installer)** 👉 **[Download PyShare-Setup.exe](https://github.com/pattanayakpratik/PyShare/releases/latest)** *(Installs into Program Files, creates Start Menu & Desktop shortcuts, and registers in Windows Settings Installed Apps)*
+* **PyShare Portable (Standalone EXE)** 👉 **[Download PyShare.exe](https://github.com/pattanayakpratik/PyShare/releases/latest/download/PyShare.exe)**
+* **PyShare Portable (ZIP Archive)** 👉 **[Download PyShare.zip](https://github.com/pattanayakpratik/PyShare/releases/latest/download/PyShare.zip)**
+* **Cross-Platform Universal Package (macOS / Linux / Windows)** 👉 **[Download PyShare-Universal.zip](https://github.com/pattanayakpratik/PyShare/releases/latest)**
 * **GitHub Releases** 👉 **[PyShare Releases](https://github.com/pattanayakpratik/PyShare/releases)**
 
 > [!NOTE]
@@ -68,6 +68,21 @@ PyShare is built around complete flexibility: **downloading an app is 100% optio
 ---
 
 <span id="whats-new"></span>
+## 🆕 What's New in v5.0.0
+
+- 📷 **QR code stays inside the app**: made in memory in PyShare's own style, never saved as a file in your folder.
+- ✕ **Cancel transfers**: a cancel button on every file and "Cancel all", on the PC and the phone.
+- 📊 **New transfer bar**: starts small, shows progress, speed and time left, and no longer covers buttons or the chat.
+- 📥 **Steadier receiving**: one combined progress bar for several files, and stalled uploads time out.
+- 🏷️ **Device names**: rename this PC; connected phones see the new name immediately.
+- 🚪 **Smoother joining**: a cancelled join request disappears from the PC, and a signed-in phone that reopens its login link goes straight in.
+- 💬 **Better chat**: links, one-tap copy and clearer messages.
+- 🎨 **Redesigned host, landing, login and guide pages**, and a proper 404 page.
+- 🔒 **Security hardening**: exclusive port use, DNS-rebinding protection and safer handling of device and file names.
+- 🌐 **Web version**: Quick Chat, a device list, and rooms that reconnect after a refresh without the PIN.
+
+---
+
 ## 🆕 What's New in v4.9.3
 
 - 💬 **Shared Clipboard & LAN Quick Chat**:
