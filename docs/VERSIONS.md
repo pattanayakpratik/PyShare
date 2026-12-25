@@ -28,9 +28,12 @@ what each one can do, and which files belong to it.
 | Feature | Desktop app | Phone page | Web version |
 | :--- | :---: | :---: | :---: |
 | Send files | ✅ add to "Shared" (files stay where they are on the PC, no copy) | ✅ send to the PC | ✅ to everyone in the room |
-| Send a whole folder | ✅ | ✅ | ➖ |
+| Send a whole folder (button, or drop it anywhere on the page) | ✅ | ✅ | ✅ |
 | Receive files | ✅ saved to `Received_Files` | ✅ download from the PC's shared list | ✅ download in the browser |
-| Preview (images, video, text) | ✅ | ✅ | ✅ |
+| Preview (images, video, text) | ✅ | ✅ | ✅ host: always · guest: once the file is downloaded (it's on the other device until then) |
+| Search in the file lists | ✅ | ✅ | ✅ |
+| ZIP all | ✅ | ✅ | ✅ made in the browser (guest: up to 1.5 GB) |
+| Remove a file from "Shared" / "Received" | ✅ | ➖ | ✅ host (the copy in Downloads stays) |
 | Transfer bar (progress, time left, speed; starts small, tap it to see every file) | ✅ | ✅ | ✅ |
 | Cancel a transfer (✕ per file, "Cancel all") | ✅ uploads | ✅ uploads (downloads: the browser's own cancel) | ✅ sending and receiving; the other device is told. Tapping the download ring also cancels (asks first) |
 | Open folder in File Explorer | ✅ | ➖ (phone) | ➖ (browser) |
@@ -39,12 +42,12 @@ what each one can do, and which files belong to it.
 
 | Feature | Desktop app | Phone page | Web version |
 | :--- | :---: | :---: | :---: |
-| Quick Chat (bubbles, names, links, Copy) | ✅ "Clipboard" tab in the hub | ✅ chat button + menu | ✅ chat button + menu (shown once in a room) |
+| Quick Chat (bubbles, names, links, Copy) | ✅ "Chat" tab | ✅ chat button + menu | ✅ host: "Chat" tab · guest: chat button + menu |
 | Unread badge + toast | ✅ | ✅ | ✅ |
 | Keeps the last 30 messages | ✅ on the PC server | ✅ (from the PC) | ✅ in the room (new joiners get the history) |
 | Message sent while the other device is away | ➖ | ➖ | ✅ shows "Sending…", delivered when it is back |
-| Attach a file / screenshot in chat | ✅ | ✅ | ➖ use file sharing instead |
-| Clear chat | ✅ host only | ➖ | ➖ (gone when the room closes) |
+| Attach a file / screenshot in chat | ✅ shown in the chat | ✅ shown in the chat | ✅ sent as a normal file, the chat says so |
+| Clear chat | ✅ host only | ➖ | ✅ host only |
 | Auto-copy incoming messages to the PC clipboard | ✅ | ➖ | ➖ |
 | Send the PC clipboard to all devices | ✅ | ➖ | ➖ |
 
@@ -56,11 +59,11 @@ what each one can do, and which files belong to it.
 | QR code | ✅ PyShare-styled, made in memory (never saved to disk) | scans it | ✅ room QR |
 | Knock (ask to join without a PIN) | ✅ accept / decline | ✅ knock button on login | ✅ the host always accepts or declines each device |
 | Join card (connecting / waiting / declined / reconnecting / disconnected) | ➖ | ➖ | ✅ guest side |
-| Connected devices list | ✅ "Devices" tab | ➖ | ✅ "Devices" card for the host (with Remove) and for every guest |
+| Connected devices list | ✅ "Devices" tab | ➖ | ✅ "Devices" tab, host only (with Remove); guests don't see each other |
 | After a refresh | ✅ stays | ✅ stays signed in (24 h, until the PC app restarts) | ✅ the room reopens and devices reconnect by themselves, no PIN |
 | After closing the page and coming back | ✅ | ✅ also when reopening the login link | ✅ "Continue" on the start screen (12 h), no PIN |
 | Leave on purpose | ➖ | ➖ | ✅ menu: "Leave Room" / "Close Room" (after that the PIN is needed again) |
-| Activity log | ✅ "Log" tab | ➖ | ➖ |
+| Activity log | ✅ "Activity" tab | ➖ | ✅ "Activity" tab, host only |
 | Internet sharing (Cloudflare tunnel) | ✅ | opens the tunnel link | ➖ (already online) |
 | Stop the server | ✅ | ➖ | ➖ |
 
@@ -83,9 +86,11 @@ what each one can do, and which files belong to it.
 | File(s) in `frontend/` | Version | Notes |
 | :--- | :--- | :--- |
 | `landing.html`, `landing.js` | Desktop app | Start screen of the app: host, or join another PC |
-| `host.html`, `host_scripts.js`, `host_styles.css` | Desktop app | Host dashboard |
+| `host.html`, `host_scripts.js` | Desktop app | Host dashboard |
+| `host_styles.css` | Desktop app + Web version | Host dashboard look, for `host.html` and the host screen in `index.html` |
 | `login.html`, `login.js` | Phone page | PIN / QR / knock before the phone page |
-| `client.html`, `client_styles.css` | Phone page | `client_styles.css` is also used by `index.html` (chat sheet) |
+| `client.html` | Phone page | |
+| `client_styles.css` | Phone page + Web version | Phone page look, for `client.html` and the guest screen in `index.html` |
 | `scripts.js` | Phone page + Desktop app | Shared app logic; `host_scripts.js` imports from it |
 | `sw.js` | Phone page + Desktop app | Offline cache |
 | `index.html`, `p2p.js` | Web version | Also served by the app at `/p2p` |
@@ -111,5 +116,8 @@ The Web version needs no backend: PeerJS handles the handshake, then the browser
     version (e.g. `5.1.0`) and add a "What's New in v5.1.0" section to `README.md`: it becomes the release notes.
   - The PyInstaller spec ships everything the app needs.
   - Adding a new shared file under `js/core/` means adding it to `sw.js` (if an app page uses it) and to the CI asset list in `.github/workflows/ci.yml`.
+- **Same screens in the app and on the web:** in `index.html`, `#screenHost` has the same markup as `host.html`, and
+  `#screenClient` the same as `client.html`. When you change a title, a button or a card in one, change it in the other too.
+  What only the app can do (needs a server on the PC): Go online, rotating PIN, open folder, PC clipboard, shutdown.
 - **One look everywhere:** chat bubbles, toasts, dialogs, the menu and the upload queue come from `js/core/`.
   Change them there, not in a page file.
