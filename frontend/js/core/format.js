@@ -35,3 +35,14 @@ export function getCategory(ext) {
     }
     return 'other';
 }
+
+/** When a file was added: "just now", "5 min ago", "3 h ago", "Yesterday", "12 Nov" */
+export function formatRelativeTime(unixSeconds) {
+    if (!unixSeconds) return '';
+    const diff = Math.max(0, Date.now() / 1000 - unixSeconds);
+    if (diff < 60) return 'just now';
+    if (diff < 3600) return `${Math.floor(diff / 60)} min ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)} h ago`;
+    if (diff < 172800) return 'Yesterday';
+    return new Date(unixSeconds * 1000).toLocaleDateString([], { day: 'numeric', month: 'short' });
+}
