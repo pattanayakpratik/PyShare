@@ -1754,7 +1754,7 @@ class TestPyShareAllFeatures(unittest.TestCase):
         for tag in entries:
             self.assertIn(" hidden", tag)
             self.assertIn('data-action="toggleChat"', tag)
-        self.assertEqual(page.count("data-chat-badge"), 2)
+        self.assertEqual(page.count("data-chat-badge"), 3)   # ... and the host's Chat tab
 
         # One message renderer / copy helper for both the app and the web
         for name in ("copyToClipboard", "copyChatMessage", "chatMessageHtml"):
@@ -1844,7 +1844,7 @@ class TestPyShareAllFeatures(unittest.TestCase):
         print("  [PASS] Step 6.5: A signed-in phone skips the login page")
 
     def test_42_web_room_survives_refresh_and_lists_devices(self):
-        """Web version: the room is remembered, devices rejoin by proving a secret, both sides list devices,
+        """Web version: the room is remembered, devices rejoin by proving a secret, the host lists devices,
         transfers show the time left, and the transfer panel stays below dialogs and the chat."""
         read = lambda *parts: open(os.path.join(main.ASSET_DIR, *parts), encoding="utf-8").read()
         page, p2p, store = read("index.html"), read("p2p.js"), read("js", "core", "room-store.js")
@@ -1852,10 +1852,13 @@ class TestPyShareAllFeatures(unittest.TestCase):
         self.assertIn("localStorage", store)
         self.assertIn("crypto.getRandomValues", store)
         self.assertNotIn("Math.random", store, "Room secrets must not come from Math.random")
-        for element in ("hostDeviceList", "clientDeviceList", "continueCard"):
+        for element in ("hostDeviceList", "continueCard"):
             self.assertIn(f'id="{element}"', page)
         self.assertIn('data-action="leaveRoom"', page)
-        for message in ("resume_challenge", "resume_proof", "resume_unknown", "room_closed", "devices", "chat_ack", "ping"):
+        # Who is connected is for the host only: not on the guest's page, and not sent to guests either
+        self.assertNotIn("clientDeviceList", page + p2p)
+        self.assertNotIn("type: 'devices'", p2p)
+        for message in ("resume_challenge", "resume_proof", "resume_unknown", "room_closed", "chat_ack", "ping"):
             self.assertIn(f"type: '{message}'" if message != "room_closed" else "'room_closed'", p2p)
         self.assertIn("data.key !== device.guestKey", p2p, "The host must check the device's secret")
         self.assertIn("formatEta(", p2p)
@@ -1900,6 +1903,56 @@ class TestPyShareAllFeatures(unittest.TestCase):
         for name in called:
             self.assertIn(f"window.{name} = {name};", scripts)
         print("  [PASS] Step 6.8: The tray menu's Check for Updates reaches the page")
+
+    def test_45_long_device_name_fits_on_a_phone(self):
+        """Phone page: a long device name must not make the page wider than the screen (it cut off the rename button)."""
+        with open(os.path.join(main.ASSET_DIR, "client_styles.css"), encoding="utf-8") as f:
+            css = f.read()
+        self.assertRegex(css, r"\.client-status-row > \* \{ min-width: 0; \}")
+        self.assertRegex(css, r"\.client-status-row \{ flex-wrap: wrap; \}")
+        # client_styles.css loads after styles.css: its body padding must keep the room for the transfer bar
+        self.assertRegex(css, r"padding: 0 0 var\(--queue-space")
+        print("  [PASS] Step 6.9: Long device names fit on a phone")
+
+    def test_46_web_screens_match_the_app(self):
+        """The web's host and guest screens are the app's host and phone page: same stylesheets, titles, buttons and tabs."""
+        read = lambda *parts: open(os.path.join(main.ASSET_DIR, *parts), encoding="utf-8").read()
+        page = read("index.html")
+        web_host = page[page.index('id="screenHost"'):page.index('id="screenKeypad"')]
+        web_guest = page[page.index('id="screenClient"'):page.index('id="joinOverlay"')]
+
+        def texts(html, pattern):
+            return [re.sub(r"<[^>]+>|\s+", " ", t).strip() for t in re.findall(pattern, html, re.S)]
+        same = {
+            "host.html": (web_host, (r'<div class="panel-title">.*?<span>(.*?)</span>', r'<h2 class="upload-heading">(.*?)</h2>',
+                                     r'<p class="upload-subheading"[^>]*>(.*?)</p>', r'<div class="upload-actions">(.*?)</div>',
+                                     r'<div class="qr-caption">(.*?)</div>', r'<button id="tabBtn[^>]*>.*?<span>(.*?)</span>',
+                                     r'<input type="search"[^>]*placeholder="([^"]+)"')),
+            "client.html": (web_guest, (r'<h3[^>]*>(.*?)</h3>', r'<p class="client-upload-sub">(.*?)</p>',
+                                        r'data-action="pickFiles" data-target="client\w+"[^>]*>\s*([A-Z][\w ]+?)\s*</button>|data-target="f\w+Input"[^>]*>\s*([A-Z][\w ]+?)\s*</button>',
+                                        r'<input type="search"[^>]*placeholder="([^"]+)"')),
+        }
+        for app_page, (web, patterns) in same.items():
+            app = read(app_page)
+            for pattern in patterns:
+                if "|data-target" in pattern:   # button labels: the two pages use different input ids
+                    find = lambda html: [a or b for a, b in re.findall(pattern, html, re.S)]
+                    self.assertEqual(find(web), find(app), app_page)
+                    continue
+                self.assertTrue(texts(app, pattern), f"{app_page}: nothing matches {pattern}")
+                self.assertEqual(texts(web, pattern), texts(app, pattern), f"index.html differs from {app_page}")
+
+        # The app's host layout, on the web only while hosting
+        self.assertRegex(read("host.html"), r'<html[^>]*class="host-studio"')
+        self.assertIn("classList.toggle('host-studio', hosting)", read("p2p.js"))
+        self.assertNotRegex(read("host_styles.css"), r"(?m)^\s*(html, body|\.app-container|\.navbar|\.status-bar)\b[^,]*\{",
+                            "Page-level rules must be limited to .host-studio: index.html loads this file too")
+        # Everything the web page loads is published with it
+        ignored = read("..", ".vercelignore").split()
+        for name in re.findall(r'<link rel="stylesheet" href="([^"]+)"', page) + re.findall(r"from '\./([^']+)'", read("p2p.js")):
+            self.assertTrue(os.path.isfile(os.path.join(main.ASSET_DIR, name)), name)
+            self.assertNotIn(f"frontend/{name}", ignored)
+        print("  [PASS] Step 6.10: The web's host and guest screens match the app")
 
 
 if __name__ == "__main__":
