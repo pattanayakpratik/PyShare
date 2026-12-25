@@ -4,11 +4,13 @@
    ========================================================================== */
 
 import { escapeHtml } from './js/core/html.js';
-import { formatSize, formatEta, getCategory } from './js/core/format.js';
+import { formatSize, formatEta, formatRelativeTime, getCategory } from './js/core/format.js';
 import { getSmartIcon } from './js/core/icons.js';
 import { showToast } from './js/core/toast.js';
 import { applySavedTheme } from './js/core/theme.js';
 import { registerActions } from './js/core/actions.js';
+import { watchFileDrops } from './js/core/drop-files.js';
+import { makeZip } from './js/core/zip.js';
 import { copyToClipboard, copyChatMessage, chatMessageHtml } from './js/core/chat.js';
 import { queueItemHtml, setQueueItemState, setCancelAllVisible, showQueue, hideQueue } from './js/core/upload-queue.js';
 import { loadTabRoom, loadLastRoom, saveRoom, forgetRoom, randomKey, claimRoom, releaseRoom } from './js/core/room-store.js';
@@ -93,12 +95,11 @@ window.setCustomIceServers = function(servers) {
 // approval. The host hands every device it accepts an id (rid) and two secrets. To get back in, the device
 // sends the id, the host proves itself with hostKey, then the device proves itself with guestKey: a stranger
 // who takes over a 4-digit PIN can play neither side.
-//   host:  { role: 'host',  pin, token, devices: [{ rid, hostKey, guestKey, name, kind }], ownIds, chat }
+//   host:  { role: 'host',  pin, token, devices: [{ rid, hostKey, guestKey, name, kind }], ownIds, chat, activity }
 //   guest: { role: 'guest', pin, rid, hostKey, guestKey, hostName, ownIds, chat }
 const PROTOCOL = 2;          // sent as v: this version can reconnect, confirms chat messages, sends pings
 const MAX_DEVICES = 20;
 let room = null;
-let guestDeviceList = [];    // guest: everyone in the room, as announced by the host
 
 function persistRoom() {
     if (!room) return;
@@ -109,9 +110,15 @@ function persistRoom() {
 }
 
 function showScreen(id) {
+    const hosting = id === 'screenHost';
+    // The host screen's columns are laid out by the page's own grid, exactly as in the app (host_styles.css)
+    document.documentElement.classList.toggle('host-studio', hosting);
     ['screenLanding', 'screenHost', 'screenKeypad', 'screenClient'].forEach(s => {
-        document.getElementById(s).style.display = s === id ? 'flex' : 'none';
+        document.getElementById(s).style.display = s !== id ? 'none' : hosting ? 'contents' : 'flex';
     });
+    // One chat, shown where the app has it: in the Chat tab for the host, in the chat sheet for a guest
+    const chatHome = hosting ? document.getElementById('hubClipPane') : document.querySelector('#clipboardModal .chat-modal-body');
+    chatHome.append(document.getElementById('clipboardChatList'), document.getElementById('chatComposer'));
 }
 
 // Start as Mobile Host
@@ -128,13 +135,16 @@ function openHostRoom(saved, resumed) {
     currentPin = room.pin;
 
     showScreen('screenHost');
+    switchHubTab('log');
     resetChat(resumed ? room.chat : null);
+    renderHostSharedFilesUI();
+    renderReceivedFilesUI();
     setRoomEntriesVisible(true);
     document.getElementById('hostPinDisplay').innerText = currentPin;
     generateHostQR(currentPin);
     openHostPeer(resumed);
-    persistRoom();
     renderDevices();
+    logActivity(resumed ? 'Room reopened' : `Room opened with PIN ${currentPin}`);   // also saves the room
 }
 
 // Register the room with the connection service, and stay registered: without that nobody can join or come back.
@@ -210,9 +220,9 @@ function reconnectBroker(p, now = false) {
 
 function updateHostStatus() {
     const live = activeConnections.filter(c => c._approved);
-    if (live.length) updateConnectionStatus(live.length === 1 ? `Connected to ${live[0]._peerName || 'device'}!` : `${live.length} devices connected`, 'green');
+    if (live.length) updateConnectionStatus(live.length === 1 ? `Connected to ${live[0]._peerName || 'device'}` : `${live.length} devices connected`, 'green');
     else if (peer && peer.disconnected) updateConnectionStatus('No internet connection. Reconnecting…', 'yellow');
-    else updateConnectionStatus('Ready! Waiting for device to scan...', 'blue');
+    else updateConnectionStatus('Ready. Waiting for a device to connect', 'blue');
 }
 
 // PyShare-styled QR as inline SVG, the same look as the Host screen QR the server draws
@@ -285,18 +295,11 @@ function generateHostQR(pin) {
         qrContainer.innerHTML = `<a href="${shareUrl}" target="_blank" style="font-size:12px;color:var(--accent-blue);word-break:break-all;">${shareUrl}</a>`;
     }
 
-    const linkEl = document.getElementById('hostShareLink');
-    if (linkEl) {
-        linkEl.innerText = shareUrl;
-        linkEl.dataset.url = shareUrl;
-    }
 }
 
 // Copy Share Link
 function copyShareLink() {
-    const linkEl = document.getElementById('hostShareLink');
-    const url = linkEl ? linkEl.dataset.url : (window.location.origin + window.location.pathname + '?room=' + currentPin);
-    if (!url) return;
+    const url = window.location.origin + window.location.pathname + '?room=' + currentPin;
     copyToClipboard(url).then((ok) => {
         if (ok) showToast('Share link copied to clipboard!', 'copy');
         else showToast('Could not copy. Share the room PIN instead.', 'error');
@@ -324,10 +327,8 @@ function connectToHost(pin) {
     const last = loadLastRoom();
     room = last && last.role === 'guest' && last.pin === pin && last.rid ? last : null;
     stopRejoin();
-    guestDeviceList = [];
     resetChat();
     setRoomEntriesVisible(true);
-    renderDevices();
     showJoinState('connecting');
     dialHost(15000);
 }
@@ -385,7 +386,6 @@ function startRejoin(showCard) {
     rejoin = { tries: 0, until: Date.now() + REJOIN_FOR, timer: null };
     joinPin = room.pin;
     updateClientStatus(`Reconnecting to ${room.hostName || 'the host'}…`, 'yellow');
-    renderDevices();
     if (showCard) showJoinState('reconnecting');
     tryRejoin();
 }
@@ -448,7 +448,6 @@ function quitRoom() {
     leaveRoom();
     if (room) forgetRoom(room);
     room = null;
-    guestDeviceList = [];
     releaseRoom();
     history.replaceState(null, '', location.pathname);   // an old ?room= link must not rejoin on a refresh
 }
@@ -518,50 +517,64 @@ function hostDevices() {
     return [...known, ...older].sort((a, b) => b.online - a.online);
 }
 
-function broadcastDevices() {
-    if (!isHost) return;
-    const list = hostDevices();
-    activeConnections.forEach(c => {
-        if (!c._approved || !(c._v >= 2)) return;
-        const devices = [{ name: deviceDisplayName(), kind: describeThisDevice(), host: true, online: true },
-            ...list.map(d => ({ name: d.name, kind: d.kind, online: d.online, you: d.rid === c._rid }))];
-        try { c.send({ type: 'devices', devices }); } catch (e) {}
-    });
-}
-
-function devicesChanged() {
-    renderDevices();
-    broadcastDevices();
-}
-
+// Only the host sees who is in the room: guests aren't told about each other
 function renderDevices() {
-    const list = document.getElementById(isHost ? 'hostDeviceList' : 'clientDeviceList');
-    const count = document.getElementById(isHost ? 'hostDeviceCount' : 'clientDeviceCount');
-    if (!list) return;
-    const connected = activeConnections.some(c => c._approved);
-    let devices;
-    if (isHost) {
-        devices = hostDevices();
-    } else {
-        // An older host doesn't announce devices: show the two we know about
-        devices = guestDeviceList.length ? guestDeviceList
-            : connected ? [{ name: activeConnections[0]._peerName || 'Host', host: true, online: true }, { name: deviceDisplayName(), kind: describeThisDevice(), online: true, you: true }] : [];
-        if (!connected) devices = devices.map(d => ({ ...d, online: !!d.you }));
-    }
-    if (count) count.textContent = String(devices.filter(d => d.online).length);
+    const list = document.getElementById('hostDeviceList');
+    if (!isHost || !list) return;
+    const devices = hostDevices();
+    document.getElementById('hostDeviceCount').textContent = String(devices.filter(d => d.online).length);
     if (!devices.length) {
-        list.innerHTML = `<li class="device-empty">${isHost ? 'No devices yet. They show up here when they join.' : 'Not connected yet'}</li>`;
+        list.innerHTML = '<div class="hub-empty">No devices yet. Phones that scan the QR code or enter the PIN show up here.</div>';
         return;
     }
     list.innerHTML = devices.map(d => {
-        const status = d.online ? (d.host ? 'Host' : d.you ? 'This device' : 'Connected') : (rejoin && d.host ? 'Reconnecting…' : 'Offline');
-        const remove = isHost
-            ? `<button type="button" class="queue-cancel-btn" data-action="removeDevice" data-rid="${escapeHtml(d.rid)}" title="Remove" aria-label="Remove ${escapeHtml(d.name)}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>` : '';
-        return `<li class="device-row${d.online ? '' : ' is-offline'}">
-            <span class="device-icon">${/iPhone|iPad|Android|Phone/i.test(`${d.kind || ''} ${d.name || ''}`) ? DEVICE_ICONS.phone : DEVICE_ICONS.pc}</span>
-            <span class="device-name" title="${escapeHtml(d.kind || d.name || '')}">${escapeHtml(d.name || 'Device')}</span>
-            <span class="device-status">${status}</span>${remove}</li>`;
+        const name = escapeHtml(d.name || 'Device');
+        const state = d.online ? 'Connected' : 'Offline';
+        return `<div class="peer-card">
+                <div class="peer-info">
+                    <div class="peer-icon-box">
+                        ${/iPhone|iPad|Android|Phone/i.test(`${d.kind || ''} ${d.name || ''}`) ? DEVICE_ICONS.phone : DEVICE_ICONS.pc}
+                        <span class="peer-status-dot ${d.online ? 'active' : 'idle'}" title="${state}"></span>
+                    </div>
+                    <div class="peer-details">
+                        <div class="peer-title"><span class="peer-nickname" title="${name}">${name}</span></div>
+                        <div class="peer-meta">${d.kind && d.kind !== d.name ? `<span>${escapeHtml(d.kind)}</span>` : ''}<span>${state}</span></div>
+                    </div>
+                </div>
+                <button type="button" class="btn-icon btn-icon-danger btn-peer-revoke" data-action="removeDevice" data-rid="${escapeHtml(d.rid)}" title="Remove this device" aria-label="Remove ${name}">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>
+                </button>
+            </div>`;
     }).join('');
+}
+
+// Host: what happened in this room, newest first (the app's Activity tab)
+const MAX_ACTIVITY_ROWS = 60;
+
+function logActivity(msg) {
+    if (!isHost || !room) return;
+    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+    room.activity = [{ time, msg }, ...(room.activity || [])].slice(0, MAX_ACTIVITY_ROWS);
+    persistRoom();
+    renderActivity();
+}
+
+function renderActivity() {
+    const rows = (room && room.activity) || [];
+    document.getElementById('hubLogPane').innerHTML = rows.map(e => `<div class="log-entry-row"><span class="log-timestamp">${escapeHtml(e.time)}</span>`
+        + `<span class="log-message" title="${escapeHtml(e.msg)}">${escapeHtml(e.msg)}</span></div>`).join('') || '<div class="hub-empty">No activity yet</div>';
+}
+
+// Host: Activity / Chat / Devices
+function switchHubTab(tab) {
+    for (const [name, btnId, paneId] of [['log', 'tabBtnLog', 'hubLogPane'], ['clip', 'tabBtnClip', 'hubClipPane'], ['peers', 'tabBtnPeers', 'hubPeersPane']]) {
+        document.getElementById(btnId).classList.toggle('active', tab === name);
+        document.getElementById(paneId).classList.toggle('active', tab === name);
+    }
+    if (tab !== 'clip') return;
+    renderChat();   // it can only scroll to the newest message while it's visible
+    // Not on phones: the keyboard would jump up and cover the messages
+    if (window.matchMedia('(hover: hover)').matches) document.getElementById('clipboardInput').focus({ preventScroll: true });
 }
 
 async function removeDevice(rid) {
@@ -579,8 +592,8 @@ async function removeDevice(rid) {
         conn._approved = false;
         activeConnections = activeConnections.filter(c => c !== conn);
     }
-    persistRoom();
-    devicesChanged();
+    logActivity(`Removed ${device.name}`);
+    renderDevices();
     updateHostStatus();
     showToast(`Removed ${device.name}`, 'success');
 }
@@ -713,8 +726,7 @@ function deviceDisplayName() {
 }
 
 function renderDeviceName() {
-    const el = document.getElementById('p2pDeviceNameText');
-    if (el) el.textContent = deviceDisplayName();
+    document.querySelectorAll('[data-device-name]').forEach(el => { el.textContent = deviceDisplayName(); });
 }
 
 async function promptDeviceName() {
@@ -733,8 +745,7 @@ async function promptDeviceName() {
         else localStorage.removeItem(DEVICE_NAME_KEY);
     } catch (e) {}
     renderDeviceName();
-    if (isHost) devicesChanged();
-    else activeConnections.forEach(c => { try { c.send({ type: 'rename', name: deviceDisplayName() }); } catch (e) {} });
+    activeConnections.filter(c => c._approved).forEach(c => { try { c.send({ type: 'rename', name: deviceDisplayName() }); } catch (e) {} });
     showToast(`This device is now "${deviceDisplayName()}"`, 'success');
 }
 window.promptDeviceName = promptDeviceName;
@@ -764,11 +775,13 @@ function askHostToApprove(conn, deviceLabel) {
                 room.devices = [...room.devices, device].slice(-MAX_DEVICES);
             }
             acceptDevice(conn, device);
-            showToast('Peer connected! Ready to transfer.', 'success');
+            logActivity(`${device.name} joined`);
+            showToast(`${device.name} connected. Ready to transfer.`, 'success');
         } else {
             updateHostStatus();
             try { conn.send({ type: 'join_declined' }); } catch (e) {}
             setTimeout(() => { try { conn.close(); } catch (e) {} }, 400);
+            logActivity(`Declined ${label}`);
             showToast(`Declined ${label}`, 'error');
         }
     });
@@ -783,6 +796,10 @@ function acceptDevice(conn, device) {
     });
     conn._approved = true;
     conn._rid = device.rid;
+    if (device.away) {
+        device.away = false;
+        logActivity(`${conn._peerName} is back`);
+    }
     conn._lastRx = Date.now();
     if (!activeConnections.includes(conn)) activeConnections.push(conn);
     try {
@@ -794,7 +811,7 @@ function acceptDevice(conn, device) {
     updateHostStatus();
     renderChat();
     persistRoom();
-    devicesChanged();
+    renderDevices();
 }
 
 // Host: a device that was in this room before wants back in
@@ -880,10 +897,9 @@ function markJoinedHost(conn, hostName) {
     conn._approved = true;
     if (hostName) conn._peerName = hostName;
     if (!activeConnections.includes(conn)) activeConnections.push(conn);
-    updateClientStatus(`Connected to ${hostName || 'Host'}!`, 'green');
+    updateClientStatus(`Connected to ${hostName || 'Host'}`, 'green');
     hideJoinOverlay();
     renderChat();
-    renderDevices();
     showToast(conn._rejoined ? `Reconnected to ${hostName || 'the host'}` : hostName ? `Connected to ${hostName}` : 'Connected! Ready to transfer.', 'success');
 }
 
@@ -959,9 +975,14 @@ function setupConnectionHandlers(conn) {
 
         if (isHost) {
             updateHostStatus();
-            devicesChanged();
+            renderDevices();
             if (!wasApproved || conn._replaced || conn._removed) return;
-            const gone = () => showToast(conn._v >= 2 ? `${conn._peerName} disconnected` : 'Peer disconnected', 'warning');
+            const gone = () => {
+                const device = room && room.devices.find(d => d.rid === conn._rid);
+                if (device) device.away = true;
+                logActivity(`${conn._peerName} ${conn._left ? 'left' : 'disconnected'}`);
+                showToast(`${conn._peerName} disconnected`, 'warning');
+            };
             // A refresh or a short drop comes back by itself: only mention it when it doesn't
             if (conn._v >= 2 && !conn._left) setTimeout(() => { if (room && !connOf(conn._rid)) gone(); }, 12000);
             else gone();
@@ -979,7 +1000,6 @@ function setupConnectionHandlers(conn) {
                 }
             }
             [...pendingFileRequests].forEach(id => dropIncoming(id, 'error', 'Disconnected'));
-            renderDevices();
         }
     });
 
@@ -999,7 +1019,7 @@ function updateConnectionStatus(text, color) {
 function updateClientStatus(text, color) {
     const el = document.getElementById('clientStatusPill');
     if (el) {
-        el.innerHTML = `<span class="status-dot" style="background:${color === 'green' ? 'var(--accent-green)' : color === 'yellow' ? 'var(--accent-yellow, #eab308)' : 'var(--accent-red)'}"></span> <span>${escapeHtml(text)}</span>`;
+        el.innerHTML = `<span class="status-dot" style="background:${color === 'green' ? 'var(--accent-green)' : color === 'yellow' ? 'var(--accent-yellow, #eab308)' : 'var(--accent-red)'}"></span> <span style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(text)}</span>`;
     }
 }
 
@@ -1035,21 +1055,23 @@ async function handleIncomingData(msg, conn) {
 
     // 0. Room messages
     if (msg.type === 'ping') return;   // only keeps conn._lastRx fresh
-    if (msg.type === 'devices' && !isHost) {
-        guestDeviceList = (Array.isArray(msg.devices) ? msg.devices.slice(0, MAX_DEVICES + 1) : []).map(d => ({
-            name: cleanDeviceName(d && d.name), kind: cleanDeviceName(d && d.kind), host: !!(d && d.host), you: !!(d && d.you), online: !!(d && d.online) }));
-        renderDevices();
-        return;
-    }
+    if (msg.type === 'devices') return;   // v5.0.0 hosts sent guests the device list; it's for the host only now
     if (msg.type === 'rename') {
         const name = cleanDeviceName(msg.name);
-        if (!isHost || !name) return;
+        if (!name) return;
+        if (!isHost) {
+            conn._peerName = name;
+            if (room) { room.hostName = name; persistRoom(); }
+            updateClientStatus(`Connected to ${name}`, 'green');
+            return;
+        }
+        if (name !== conn._peerName) logActivity(`${conn._peerName} is now called ${name}`);
         conn._peerName = name;
         const device = room && room.devices.find(d => d.rid === conn._rid);
         if (device) device.name = name;
         persistRoom();
         updateHostStatus();
-        devicesChanged();
+        renderDevices();
         return;
     }
     if (msg.type === 'left' && isHost) {   // left on purpose: it has forgotten its key
@@ -1062,7 +1084,6 @@ async function handleIncomingData(msg, conn) {
     if ((msg.type === 'room_closed' || msg.type === 'removed') && !isHost) {
         quitRoom();
         updateClientStatus('Disconnected from Host', 'red');
-        renderDevices();
         showJoinState(msg.type === 'removed' ? 'removed' : 'closed');
         return;
     }
@@ -1120,6 +1141,7 @@ async function handleIncomingData(msg, conn) {
             delete activeTransfers[msg.id];
             markQueueDone(msg.id);
             updateCatalogButtonState(msg.id, 'downloaded');
+            settleZipFile(msg.id, true);
             showToast(`Saved to disk: ${transfer.meta.name}`, 'save');
             return;
         }
@@ -1136,7 +1158,8 @@ async function handleIncomingData(msg, conn) {
                 category: transfer.meta.category,
                 ext: transfer.meta.ext,
                 url: objectUrl,
-                blob: blob
+                blob: blob,
+                at: Date.now()
             };
 
             const existingIdx = receivedFilesList.findIndex(f => f.id === fileRecord.id);
@@ -1150,16 +1173,10 @@ async function handleIncomingData(msg, conn) {
             markQueueDone(msg.id);
             renderReceivedFilesUI();
             updateCatalogButtonState(msg.id, 'downloaded');
+            logActivity(`Received ${fileRecord.name} (${formatSize(fileRecord.size)}) from ${conn._peerName || 'a device'}`);
+            if (settleZipFile(msg.id, true)) return;   // it goes into the ZIP, not to Downloads by itself
 
-            try {
-                const a = document.createElement('a');
-                a.href = objectUrl;
-                a.download = fileRecord.name;
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-            } catch (e) {}
-
+            saveToDevice(objectUrl, fileRecord.name);
             showToast(`Saved: ${fileRecord.name}`, 'save');
         } catch (err) {
             dropIncoming(msg.id, 'error', 'Failed');
@@ -1186,6 +1203,7 @@ async function handleIncomingData(msg, conn) {
     else if (msg.type === 'files_catalog') {
         const newCount = (msg.files || []).length;
         const oldCount = peerCatalogFiles.length;
+        (msg.files || []).forEach(f => { f.at = Number(f.at) ? f.at + clockOffset : 0; });   // on this device's clock
         if (newCount > oldCount && oldCount > 0) {
             showToast(`Host shared ${newCount - oldCount} new file${newCount - oldCount > 1 ? 's' : ''}`, 'info');
         }
@@ -1209,6 +1227,13 @@ async function handleIncomingData(msg, conn) {
     }
     else if (msg.type === 'chat_ack') {
         confirmChat(msg.ids);
+    }
+    else if (msg.type === 'chat_clear' && !isHost) {
+        resetChat();
+        persistRoom();
+    }
+    else if (msg.type === 'catalog_request' && isHost) {
+        syncSharedFilesToPeer(conn);
     }
 }
 
@@ -1240,9 +1265,9 @@ function processIncomingChunk(fileId, chunk) {
 function sendFiles(files) {
     if (!files || !files.length) return;
 
-    // Allow Host to stage files in "Shared by You" even before a peer connects
+    // The host can add files to "Shared" before anyone connects
     if (activeConnections.length === 0 && !isHost) {
-        showToast('No peer connected yet. Scan QR code to connect!', 'warning');
+        showToast('Not connected to the host right now', 'warning');
         return;
     }
 
@@ -1263,17 +1288,9 @@ function sendFiles(files) {
                 size: file.size,
                 category: category,
                 ext: ext,
-                file: file
+                file: file,
+                at: Date.now()
             });
-            renderHostSharedFilesUI();
-            if (room) { room.sharedCount = sharedFilesList.length; persistRoom(); }
-
-            // Sync updated catalog to all connected peers
-            if (activeConnections.length > 0) {
-                activeConnections.forEach(conn => {
-                    syncSharedFilesToPeer(conn);
-                });
-            }
         } else {
             // Client drops files: directly send to connected Host
             if (activeConnections.length > 0) {
@@ -1285,12 +1302,110 @@ function sendFiles(files) {
     });
 
     if (isHost) {
-        if (activeConnections.length === 0) {
-            showToast('Files staged! They will sync as soon as a peer connects.', 'success');
-        } else {
-            showToast(`Shared ${files.length} file${files.length > 1 ? 's' : ''} with peer!`, 'success');
+        const what = files.length > 1 ? `${files.length} files` : files[0].name;
+        sharedFilesChanged();
+        logActivity(`Added ${what} to Shared`);
+        showToast(`Added ${what} to Shared`, 'success');
+    }
+}
+
+// Host: show the list and send it to everyone in the room
+function sharedFilesChanged() {
+    renderHostSharedFilesUI();
+    if (room) { room.sharedCount = sharedFilesList.length; persistRoom(); }
+    activeConnections.forEach(conn => { try { syncSharedFilesToPeer(conn); } catch (e) {} });
+}
+
+// Host: take a file off a list. Asked first, like in the app.
+async function removeFile(id, listName) {
+    const shared = listName === 'shared';
+    const file = (shared ? sharedFilesList : receivedFilesList).find(f => f.id === id);
+    if (!file) return;
+    const sure = await showPyShareConfirm({ title: shared ? 'Remove from Shared?' : 'Remove from this list?',
+        message: shared ? `"${file.name}" will no longer be available to connected devices.` : `"${file.name}" is removed from this page. The copy in your Downloads folder stays.`,
+        confirmText: 'Remove', isDanger: true });
+    if (!sure) return;
+    if (file.url) URL.revokeObjectURL(file.url);
+    if (shared) {
+        sharedFilesList = sharedFilesList.filter(f => f.id !== id);
+        sharedFilesChanged();
+        logActivity(`Removed ${file.name} from Shared`);
+    } else {
+        receivedFilesList = receivedFilesList.filter(f => f.id !== id);
+        renderReceivedFilesUI();
+    }
+    showToast(`Removed ${file.name}`, 'trash');
+}
+
+// Save a file (a blob: URL) to this device's Downloads
+function saveToDevice(url, name) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+}
+
+// --- ZIP ALL ---
+// The host zips files it has. A guest first downloads the ones it doesn't have yet, one after the other.
+let zipBusy = false;
+let zipWait = null;   // guest: { id, done } the file the ZIP is waiting for
+const MAX_GUEST_ZIP = 1.5 * 1024 * 1024 * 1024;   // downloaded files are held in the browser's memory until the ZIP is saved
+
+/** A transfer ended. True when it was for the ZIP. */
+function settleZipFile(id, ok) {
+    if (!zipWait || zipWait.id !== id) return false;
+    const { done } = zipWait;
+    zipWait = null;
+    done(ok);
+    return true;
+}
+
+async function zipAll(listName) {
+    if (zipBusy) {
+        showToast('A ZIP is already being made', 'info');
+        return;
+    }
+    const source = listName === 'received' ? receivedFilesList : listName === 'shared' ? sharedFilesList : peerCatalogFiles;
+    if (!source.length) {
+        showToast('There are no files to ZIP yet', 'warning');
+        return;
+    }
+    zipBusy = true;
+    try {
+        const files = listName === 'catalog' ? await collectCatalogFiles([...source])
+            : source.map(f => ({ name: (f.file && f.file.webkitRelativePath) || f.name, blob: f.file || f.blob }));
+        if (!files) return;
+        showToast(`Making a ZIP of ${files.length} file${files.length > 1 ? 's' : ''}…`, 'info');
+        const url = URL.createObjectURL(await makeZip(files));
+        saveToDevice(url, `PyShare-${listName === 'received' ? 'received' : 'shared'}.zip`);
+        setTimeout(() => URL.revokeObjectURL(url), 10 * 60 * 1000);   // a big one takes a while to save
+    } catch (e) {
+        showToast(e instanceof RangeError ? 'These files are too big for one ZIP. Download them one by one.' : 'Could not make the ZIP. Download the files one by one.', 'error');
+    } finally {
+        zipBusy = false;
+    }
+}
+
+// Guest: every file the host shares, or null when one of them didn't arrive
+async function collectCatalogFiles(catalog) {
+    if (catalog.reduce((n, f) => n + (f.size || 0), 0) > MAX_GUEST_ZIP) throw new RangeError('Too big');
+    const have = (id) => receivedFilesList.find(f => f.id === id);
+    for (const f of catalog) {
+        // The second round is for a file that was already being written straight to disk: that copy can't go into a ZIP
+        for (let round = 0; round < 2 && !have(f.id); round++) {
+            const arrived = await new Promise((done) => {
+                zipWait = { id: f.id, done };
+                if (!activeTransfers[f.id] && !pendingFileRequests.has(f.id)) requestFileFromHost(f.id, true);
+            });
+            if (!arrived) {
+                showToast(`ZIP stopped: ${f.name} was not downloaded`, 'warning');
+                return null;
+            }
         }
     }
+    return catalog.map(f => ({ name: f.name, blob: have(f.id).blob }));
 }
 
 // High-throughput WebRTC buffer drain with 4MB high-water / 1MB low-water marks
@@ -1455,7 +1570,8 @@ function syncSharedFilesToPeer(conn) {
         name: f.name,
         size: f.size,
         category: f.category,
-        ext: f.ext
+        ext: f.ext,
+        at: f.at
     }));
     conn.send({
         type: 'files_catalog',
@@ -1463,9 +1579,10 @@ function syncSharedFilesToPeer(conn) {
     });
 }
 
-async function requestFileFromHost(fileId) {
+async function requestFileFromHost(fileId, forZip = false) {
     if (activeConnections.length === 0) {
-        showToast('No active peer connection', 'warning');
+        showToast('Not connected to the host right now', 'warning');
+        settleZipFile(fileId, false);
         return;
     }
 
@@ -1473,12 +1590,7 @@ async function requestFileFromHost(fileId) {
     const existing = receivedFilesList.find(f => f.id === fileId);
     if (existing && existing.url) {
         showToast(`Downloading ${existing.name}...`, 'save');
-        const a = document.createElement('a');
-        a.href = existing.url;
-        a.download = existing.name;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
+        saveToDevice(existing.url, existing.name);
         return;
     }
 
@@ -1492,14 +1604,17 @@ async function requestFileFromHost(fileId) {
     }
 
     const target = peerCatalogFiles.find(f => f.id === fileId);
-    if (!target) return;
+    if (!target) {
+        settleZipFile(fileId, false);
+        return;
+    }
 
     cancelledIncoming.delete(fileId);   // asked for again: accept it this time
     pendingFileRequests.add(fileId);
     updateCatalogButtonState(fileId, 'pending');
 
     // Stream large files directly to disk using File System Access API if supported
-    if (window.showSaveFilePicker && target.size > 50 * 1024 * 1024) {
+    if (!forZip && window.showSaveFilePicker && target.size > 50 * 1024 * 1024) {
         try {
             const handle = await window.showSaveFilePicker({
                 suggestedName: target.name
@@ -1584,6 +1699,7 @@ function dropIncoming(id, state, text) {
     pendingFileRequests.delete(id);
     updateCatalogButtonState(id, receivedFilesList.some(f => f.id === id) ? 'downloaded' : 'idle');
     finishQueueItem(id, state, text);
+    settleZipFile(id, false);
 }
 
 function cancelIncoming(id, { quiet = false } = {}) {
@@ -1711,7 +1827,9 @@ function updateQueueHeader() {
     const speedEl = document.getElementById('queueSpeed');
     const all = [...meters.values()];
     const active = all.filter(m => !m.done);
+    const bar = document.getElementById('queueOverallBar');
     if (!active.length) {
+        if (bar) bar.style.width = '0%';
         if (statusEl) statusEl.innerText = 'Transfer Queue';
         if (speedEl) speedEl.innerText = '';
         return;
@@ -1721,6 +1839,7 @@ function updateQueueHeader() {
     const current = sum(all, 'current');
     const speed = sum(active.filter(m => !m.waiting), 'speed');
     const pct = total ? Math.min(99, Math.round((current / total) * 100)) : 0;
+    if (bar) bar.style.width = pct + '%';
     if (statusEl) statusEl.innerText = [`${pct}%`, timeLeft(total - current, speed)].filter(Boolean).join(' • ');
     if (speedEl) speedEl.innerText = speed > 0 ? `${formatSize(speed)}/s` : '';
 }
@@ -1755,95 +1874,74 @@ function markQueueDone(id) {
 }
 
 // --- FILE LIST RENDERING ---
-function renderHostSharedFilesUI() {
-    const list = document.getElementById('hostSharedFileList');
-    if (!list) return;
+const ROW_ICONS = {
+    preview: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+    download: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+    remove: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+};
 
-    if (sharedFilesList.length === 0) {
-        list.innerHTML = `<li class="empty-state">No files shared yet</li>`;
-        return;
-    }
+const searchText = (id) => document.getElementById(id).value.trim().toLowerCase();
+const matching = (files, query) => files.filter(f => String(f.name).toLowerCase().includes(query));
 
-    list.innerHTML = sharedFilesList.map(f => `
+function fileRowHtml(f, nameHtml, actionsHtml) {
+    const age = f.at ? formatRelativeTime(f.at / 1000) : '';
+    return `
         <li class="file-row">
-            <div class="file-icon">${getSmartIcon(f.category, f.ext)}</div>
+            <div class="file-icon ${/^[a-z]+$/.test(f.category || '') ? 'cat-' + f.category : ''}">${getSmartIcon(f.category, f.ext)}</div>
             <div class="file-details">
-                <span class="file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
-                <div class="file-size">${formatSize(f.size)}</div>
+                ${nameHtml}
+                <div class="file-size">${formatSize(f.size)}${age ? `<span class="file-meta-sep">&bull;</span>${escapeHtml(age)}` : ''}</div>
             </div>
-        </li>
-    `).join('');
+            <div class="file-actions">${actionsHtml}</div>
+        </li>`;
+}
+
+// Host: its Received and Shared lists. The files are all on this device, so each can be previewed and saved.
+function renderHostList(listName, files, listId, countId, searchId, emptyText) {
+    document.getElementById(countId).textContent = String(files.length);
+    const query = searchText(searchId);
+    document.getElementById(listId).innerHTML = matching(files, query).map(f => {
+        const id = `data-file-id="${escapeHtml(f.id)}"`;
+        return fileRowHtml(f,
+            `<a href="#" data-action="preview" ${id} class="file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</a>`,
+            `<button type="button" class="action-circle-btn" data-action="preview" ${id} title="Preview">${ROW_ICONS.preview}</button>
+             <button type="button" class="action-circle-btn" data-action="saveFile" ${id} title="Download">${ROW_ICONS.download}</button>
+             <button type="button" class="action-circle-btn btn-del" data-action="removeFile" data-list="${listName}" ${id} title="Remove">${ROW_ICONS.remove}</button>`);
+    }).join('') || `<li class="empty-state">${query ? `No ${listName} files match your search` : emptyText}</li>`;
+}
+
+function renderHostSharedFilesUI() {
+    renderHostList('shared', sharedFilesList, 'hostSharedFileList', 'sharedCount', 'searchShared', 'Nothing shared yet. Add files to share them.');
 }
 
 function renderReceivedFilesUI() {
-    const listHost = document.getElementById('receivedFileList');
-    const listClient = document.getElementById('receivedFileListClient');
-    const targets = [listHost, listClient].filter(Boolean);
-
-    targets.forEach(list => {
-        if (receivedFilesList.length === 0) {
-            list.innerHTML = `<li class="empty-state">No files received yet</li>`;
-            return;
-        }
-
-        list.innerHTML = receivedFilesList.map(f => `
-            <li class="file-row">
-                <div class="file-icon ${/^[a-z]+$/.test(f.category || '') ? 'cat-' + f.category : ''}">${getSmartIcon(f.category, f.ext)}</div>
-                <div class="file-details">
-                    <a href="#" data-action="preview" data-file-id="${escapeHtml(f.id)}" class="file-name" title="${escapeHtml(f.name)}">
-                        ${escapeHtml(f.name)}
-                    </a>
-                    <div class="file-size">${formatSize(f.size)}</div>
-                </div>
-                <div class="file-actions">
-                    <button class="action-circle-btn" data-action="preview" data-file-id="${escapeHtml(f.id)}" title="Preview"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>
-                    <a href="${f.url}" download="${escapeHtml(f.name)}" class="action-circle-btn" title="Download"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></a>
-                </div>
-            </li>
-        `).join('');
-    });
+    renderHostList('received', receivedFilesList, 'receivedFileList', 'receivedCount', 'searchReceived', 'No files received yet. Files sent from phones land here.');
 }
 
+// Guest: the host's files
 function renderPeerCatalog(files) {
     peerCatalogFiles = files || [];
-    const list = document.getElementById('peerCatalogList');
-    if (!list) return;
-
-    if (!files || files.length === 0) {
-        list.innerHTML = `<li class="empty-state">Host has not added files yet</li>`;
-        return;
-    }
-
-    list.innerHTML = files.map(f => {
-        const isDownloaded = receivedFilesList.some(rf => rf.id === f.id);
-        const isTransferring = !!activeTransfers[f.id];
-        const isPending = pendingFileRequests.has(f.id);
-
-        let view = catalogButtonView('idle');
-        if (isDownloaded) {
-            view = catalogButtonView('downloaded');
-        } else if (isTransferring) {
-            const tr = activeTransfers[f.id];
-            view = catalogButtonView('downloading', tr ? (tr.receivedBytes / (tr.meta?.size || 1)) * 100 : 0);
-        } else if (isPending) {
-            view = catalogButtonView('pending');
-        }
-        const catClass = /^[a-z]+$/.test(f.category || '') ? `cat-${f.category}` : '';
-
-        return `
-            <li class="file-row">
-                <div class="file-icon ${catClass}">${getSmartIcon(f.category, f.ext)}</div>
-                <div class="file-details">
-                    <span class="file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
-                    <div class="file-size">${formatSize(f.size)}</div>
-                </div>
-                <div class="file-actions">
-                    <button type="button" id="btn_dl_${escapeHtml(f.id)}" class="action-circle-btn catalog-dl-btn ${view.cls}" ${view.disabled ? 'disabled' : ''} data-action="requestFile" data-file-id="${escapeHtml(f.id)}" title="${view.label}" aria-label="${view.label}">${view.html}</button>
-                </div>
-            </li>
-        `;
-    }).join('');
+    const query = searchText('searchCatalog');
+    document.getElementById('peerCatalogList').innerHTML = matching(peerCatalogFiles, query).map(f => {
+        const have = receivedFilesList.some(rf => rf.id === f.id);
+        const tr = activeTransfers[f.id];
+        const view = have ? catalogButtonView('downloaded')
+            : tr ? catalogButtonView('downloading', (tr.receivedBytes / (tr.meta.size || 1)) * 100)
+            : catalogButtonView(pendingFileRequests.has(f.id) ? 'pending' : 'idle');
+        const id = escapeHtml(f.id);
+        return fileRowHtml(f, `<span class="file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>`,
+            // There is nothing to preview until the file has been downloaded from the other device
+            `<button type="button" id="btn_view_${id}" class="action-circle-btn" data-action="preview" data-file-id="${id}" title="Preview" aria-label="Preview" ${have ? '' : 'hidden'}>${ROW_ICONS.preview}</button>
+             <button type="button" id="btn_dl_${id}" class="action-circle-btn catalog-dl-btn ${view.cls}" data-action="requestFile" data-file-id="${id}" title="${view.label}" aria-label="${view.label}">${view.html}</button>`);
+    }).join('') || `<li class="empty-state">${query ? 'No files match your search' : "The host hasn't shared any files yet"}</li>`;
 }
+
+// "just now" becomes "1 min ago"
+setInterval(() => {
+    if (!room || document.visibilityState === 'hidden') return;
+    if (isHost) { renderHostSharedFilesUI(); renderReceivedFilesUI(); }
+    else renderPeerCatalog(peerCatalogFiles);
+}, 60000);
 
 // Update catalog download button state in real time
 // Round download button on the host's files (guest). The old wide "Download" label squeezed file names;
@@ -1865,12 +1963,14 @@ function catalogButtonView(state, pct = 0) {
         return { cls: 'is-busy is-progress', html: `${ring}<span class="dl-pct">${p}</span>${CATALOG_ICONS.cancel}`, label: `Downloading, ${p}%. Tap to cancel`, disabled: false };
     }
     if (state === 'downloaded') return { cls: 'is-done', html: CATALOG_ICONS.done, label: 'Downloaded. Tap to download again', disabled: false };
-    return { cls: 'is-primary', html: CATALOG_ICONS.download, label: 'Download', disabled: false };
+    return { cls: '', html: CATALOG_ICONS.download, label: 'Download', disabled: false };
 }
 
 function updateCatalogButtonState(fileId, state, pct = 0) {
     const btn = document.getElementById('btn_dl_' + fileId);
     if (!btn) return;
+    const eye = document.getElementById('btn_view_' + fileId);
+    if (eye) eye.hidden = !receivedFilesList.some(f => f.id === fileId);
     const view = catalogButtonView(state, pct);
     btn.className = `action-circle-btn catalog-dl-btn ${view.cls}`;
     btn.disabled = view.disabled;
@@ -1881,11 +1981,16 @@ function updateCatalogButtonState(fileId, state, pct = 0) {
 }
 
 // --- LIGHTBOX PREVIEW MODAL ---
+// A file on this device: received, or shared by this host (its URL is made when it's first needed)
+function localFile(fileId) {
+    const f = receivedFilesList.find(item => item.id === fileId) || sharedFilesList.find(item => item.id === fileId);
+    if (f && !f.url) f.url = URL.createObjectURL(f.file);
+    return f;
+}
+
 function openPreviewBlobById(fileId) {
-    const f = receivedFilesList.find(item => item.id === fileId);
-    if (f) {
-        openPreviewBlob(f.name, f.category, f.url, f.size);
-    }
+    const f = localFile(fileId);
+    if (f) openPreviewBlob(f.name, f.category, f.url, f.size);
 }
 
 function openPreviewBlob(filename, category, url, size) {
@@ -1971,14 +2076,24 @@ function addChatMessage(m) {
     return true;
 }
 
+// The host's Chat tab counts as open while it's on the screen (on a phone it can be scrolled away)
+let chatPaneVisible = false;
+new IntersectionObserver((entries) => {
+    chatPaneVisible = entries[entries.length - 1].isIntersecting;
+    if (chatPaneVisible && chatUnread) {
+        chatUnread = 0;
+        updateChatBadges();
+    }
+}, { threshold: 0.3 }).observe(document.getElementById('hubClipPane'));
+
 function isChatOpen() {
+    if (isHost) return chatPaneVisible;
     const modal = document.getElementById('clipboardModal');
     return !!modal && modal.classList.contains('open');
 }
 
 function renderChat() {
-    const count = document.getElementById('chatMessageCount');
-    if (count) count.textContent = `${chatMessages.length}/${MAX_CHAT_MESSAGES}`;
+    document.querySelectorAll('[data-chat-count]').forEach(el => { el.textContent = `${chatMessages.length}/${MAX_CHAT_MESSAGES}`; });
     const list = document.getElementById('clipboardChatList');
     if (!list) return;
     if (!chatMessages.length) {
@@ -2072,25 +2187,58 @@ function resendPendingChat(conn) {
 
 function sendChat() {
     const input = document.getElementById('clipboardInput');
-    const text = input ? input.value.trim() : '';
-    if (!text) return;
+    const text = input.value.trim();
+    if (text && sendChatText(text)) input.value = '';
+}
+
+function sendChatText(text) {
     const targets = activeConnections.filter(c => c._approved);
     // Nobody connected this second, but a device that can come back: it gets the message then
     const later = !!room && (isHost ? room.devices.length > 0 : !!room.rid);
     if (!targets.length && !later) {
         showToast('No device connected yet', 'warning');
-        return;
+        return false;
     }
     const m = { id: newChatId(), text: text.slice(0, 5000), sender: deviceDisplayName(), fromHost: isHost, ts: Date.now(), own: true,
         pending: !targets.length || targets.every(c => c._v >= 2) };
     addChatMessage(m);
     targets.forEach(c => { try { c.send(chatPacket(m)); } catch (e) {} });
-    input.value = '';
     persistRoom();
     renderChat();
+    return true;
+}
+
+// Attach button, or a pasted image: the file is sent like any other, and the chat says so
+function sendChatAttachment(file) {
+    if (!file || !sendChatText(`Sent a file: ${file.name}`)) return;
+    sendFiles([file]);
+}
+
+document.addEventListener('paste', (e) => {
+    if (!e.target || e.target.id !== 'clipboardInput') return;
+    const image = Array.from((e.clipboardData && e.clipboardData.files) || []).find(f => f.type.startsWith('image/'));
+    if (!image) return;
+    e.preventDefault();
+    sendChatAttachment(image);
+});
+
+// Host: for everyone in the room, like in the app
+async function clearChat() {
+    if (!chatMessages.length) return;
+    const sure = await showPyShareConfirm({ title: 'Clear the chat?', message: 'All messages are removed on every connected device.', confirmText: 'Clear', isDanger: true });
+    if (!sure) return;
+    resetChat();
+    logActivity('Chat cleared');   // also saves the room
+    activeConnections.forEach(c => { try { c.send({ type: 'chat_clear' }); } catch (e) {} });
 }
 
 function toggleChat(open) {
+    if (isHost && room) {   // the host's chat is a tab on its page
+        if (open === false) return;
+        switchHubTab('clip');
+        document.getElementById('hubClipPane').scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+    }
     const modal = document.getElementById('clipboardModal');
     if (!modal) return;
     const show = typeof open === 'boolean' ? open : !modal.classList.contains('open');
@@ -2165,39 +2313,19 @@ window.addEventListener('keydown', (e) => {
     }
 });
 
-// Drag & Drop Support for Desktop Web Browsers
-function setupDragAndDrop() {
-    window.addEventListener('dragover', (e) => e.preventDefault(), false);
-    window.addEventListener('drop', (e) => e.preventDefault(), false);
-
-    const zones = [document.getElementById('hostDropZone'), document.getElementById('clientDropZone')];
-    zones.forEach((zone) => {
-        if (!zone) return;
-        zone.addEventListener('dragenter', (e) => {
-            e.preventDefault();
-            zone.classList.add('dragover');
-        }, false);
-        zone.addEventListener('dragover', (e) => {
-            e.preventDefault();
-            zone.classList.add('dragover');
-        }, false);
-        zone.addEventListener('dragleave', (e) => {
-            e.preventDefault();
-            zone.classList.remove('dragover');
-        }, false);
-        zone.addEventListener('drop', (e) => {
-            e.preventDefault();
-            zone.classList.remove('dragover');
-            if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                sendFiles(e.dataTransfer.files);
-            }
-        }, false);
-    });
-}
+// Drop files or folders anywhere on the page, like in the app
+watchFileDrops({
+    target: () => {
+        if (!room && !activeConnections.length) return null;   // not in a room
+        return isHost
+            ? { zone: document.getElementById('hostDropZone'), title: 'Drop to share', text: 'Connected devices will be able to download them' }
+            : { zone: document.getElementById('clientDropZone'), title: 'Drop to send to the host', text: 'Files go straight to the other device' };
+    },
+    onFiles: (files) => sendFiles(files),
+});
 
 // Auto-check URL for ?room=XXXX or ?mode=host on page load & setup drag/drop
 window.addEventListener('DOMContentLoaded', () => {
-    setupDragAndDrop();
     renderDeviceName();
     const params = new URLSearchParams(window.location.search);
     const roomParam = params.get('room');
@@ -2236,6 +2364,9 @@ registerActions({
     toggleChat: () => { toggleChat(); closeMenu(); },
     closeChat: () => toggleChat(false),
     sendChat: () => sendChat(),
+    sendChatAttachment: (el) => { sendChatAttachment(el.files[0]); el.value = ''; },
+    clearChat: () => clearChat(),
+    switchTab: (el) => switchHubTab(el.dataset.tab),
     copyChatMessage: (el) => copyChatMessage(el, el.dataset.text),
 
     // Rooms
@@ -2268,7 +2399,18 @@ registerActions({
 
     // Files
     pickFiles: (el) => document.getElementById(el.dataset.target).click(),
-    sendPickedFiles: (el) => sendFiles(el.files),
+    sendPickedFiles: (el) => { sendFiles(Array.from(el.files)); el.value = ''; },   // emptied, so the same file can be picked again
+    saveFile: (el) => { const f = localFile(el.dataset.fileId); if (f) saveToDevice(f.url, f.name); },
+    removeFile: (el) => removeFile(el.dataset.fileId, el.dataset.list),
+    zipAll: (el) => zipAll(el.dataset.list),
+    searchReceived: () => renderReceivedFilesUI(),
+    searchShared: () => renderHostSharedFilesUI(),
+    searchCatalog: () => renderPeerCatalog(peerCatalogFiles),
+    refreshCatalog: () => {
+        const host = activeConnections.find(c => c._approved);
+        if (host) host.send({ type: 'catalog_request' });
+        else showToast('Not connected to the host right now', 'warning');
+    },
     preview: (el, e) => { e.preventDefault(); openPreviewBlobById(el.dataset.fileId); },
     requestFile: (el) => requestFileFromHost(el.dataset.fileId),
     cancelTransfer: (el) => cancelTransfer(el.dataset.transferId, el.dataset.direction),
