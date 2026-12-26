@@ -20,6 +20,7 @@ import socket
 import ctypes
 import re
 import unittest
+import unittest.mock
 import tempfile
 import importlib.util
 import shutil
@@ -1147,15 +1148,15 @@ class TestPyShareAllFeatures(unittest.TestCase):
         self.assertIn(test_shared, res_delete["deleted"])
         self.assertIn(test_received, res_delete["deleted"])
 
-        # 3. Verify Inno Setup installer script contains AppMutex, uninstall prompt, var keyword, and DelTree
+        # 3. The installer asks first and lets PyShare delete: PyShare knows its folders and spares everything else
         iss_path = os.path.join(os.path.dirname(__file__), "..", "installer", "pyshare_installer.iss")
         self.assertTrue(os.path.isfile(iss_path))
         with open(iss_path, "r", encoding="utf-8") as f:
             iss_content = f.read()
         self.assertIn("AppMutex=Global\\PyShare_Desktop_App_Mutex", iss_content)
         self.assertIn("procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);", iss_content)
-        self.assertIn("var\n  DesktopFolder: String;", iss_content)
-        self.assertIn("DelTree", iss_content)
+        self.assertIn("--uninstall --delete-files", iss_content)
+        self.assertNotIn("DelTree", iss_content)
         self.assertIn("PyShare_Files", iss_content)
 
         print("  [PASS] Step 4.12: Uninstall sharing files cleanup options verified")
@@ -1953,6 +1954,194 @@ class TestPyShareAllFeatures(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(main.ASSET_DIR, name)), name)
             self.assertNotIn(f"frontend/{name}", ignored)
         print("  [PASS] Step 6.10: The web's host and guest screens match the app")
+
+    def _own_home(self):
+        """A pretend user folder, so nothing here can touch the developer's Desktop, Downloads or settings."""
+        home = tempfile.mkdtemp(prefix="pyshare_home_")
+        for name in ("Desktop", "Downloads", "AppData"):
+            os.makedirs(os.path.join(home, name))
+        for patch in (
+            unittest.mock.patch.object(main, "get_downloads_folder", lambda: os.path.join(home, "Downloads")),
+            unittest.mock.patch.object(main, "get_old_storage_dir", lambda: os.path.join(home, "Desktop", "PyShare_Files")),
+            unittest.mock.patch.object(main, "app_data_dir", lambda: os.path.join(home, "AppData", "PyShare")),
+            unittest.mock.patch.object(main, "CONFIG_FILE", os.path.join(home, "config.json")),
+            unittest.mock.patch.object(main, "DOWNLOAD_DIR", os.path.join(home, "AppData", "PyShare", "Shared_Files")),
+            unittest.mock.patch.object(main, "UPLOAD_DIR", os.path.join(home, "Downloads", "PyShare")),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(shutil.rmtree, home, True)
+        self.addCleanup(main.STAGED_FILES.clear)
+        main.STAGED_FILES.clear()
+
+        def put(*parts, text="x"):
+            path = os.path.join(home, *parts)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+            return path
+        return home, put
+
+    def test_47_received_files_go_to_downloads(self):
+        """Received files go to Downloads/PyShare. Old Desktop folders saved in the config are replaced, never emptied."""
+        home, put = self._own_home()
+        old = os.path.join(home, "Desktop", "PyShare_Files")
+        new = os.path.join(home, "Downloads", "PyShare")
+        self.assertEqual(main.load_app_config()["received_dir"], new)
+
+        def saved(**cfg):
+            main.save_app_config(cfg)
+            return main.load_app_config()
+        old_dirs = {"received_dir": os.path.join(old, "Received_Files"), "shared_dir": os.path.join(old, "Shared_Files")}
+        put("Desktop", "PyShare_Files", "Received_Files", "old.jpg")
+        cfg = saved(**old_dirs)
+        self.assertEqual(cfg["received_dir"], new)
+        self.assertEqual(cfg["shared_dir"], os.path.join(home, "AppData", "PyShare", "Shared_Files"))
+        still_shared = put("Desktop", "PyShare_Files", "Shared_Files", "doc.txt")
+        self.assertEqual(saved(**old_dirs)["shared_dir"], old_dirs["shared_dir"], "Files in the old shared folder vanish from Shared")
+        own = os.path.join(home, "My folder")
+        self.assertEqual(saved(received_dir=own)["received_dir"], own, "A folder the user chose must stay")
+
+        main.remove_empty_old_folders()
+        self.assertTrue(os.path.isfile(still_shared) and os.path.isfile(os.path.join(old, "Received_Files", "old.jpg")))
+        shutil.rmtree(old)
+        os.makedirs(os.path.join(old, "Shared_Files"))
+        main.remove_empty_old_folders()
+        self.assertFalse(os.path.exists(old), "Empty old folder left on the Desktop")
+
+        # Uninstall: PyShare's own folders only
+        mine = put("Downloads", "tax.pdf")
+        original = put("Videos", "film.mp4")
+        in_own = put("My folder", "keep.txt")
+        got = put("Downloads", "PyShare", "photo.jpg")
+        main.share_paths([original])
+        saved(received_dir=own)
+        main.cleanup_sharing_files(delete_shared=False, delete_received=False, delete_config=False)
+        self.assertTrue(os.path.isfile(got))
+        result = main.cleanup_sharing_files(delete_shared=True, delete_received=True)
+        self.assertFalse(os.path.exists(new))
+        for path in (mine, original, in_own):
+            self.assertTrue(os.path.isfile(path), f"Uninstall deleted {path}")
+        self.assertIn(own, result["preserved"])
+
+        # Deleting the last received file must not remove the folder itself, or Downloads
+        got = put("Downloads", "PyShare", "Trip", "day 1", "a.jpg")
+        os.remove(mine)
+        self._post("/api/delete", {"filename": "Trip/day 1/a.jpg", "folder": "received"})
+        self.assertFalse(os.path.exists(got))
+        self.assertEqual(os.listdir(new), [], "Empty subfolders left behind")
+        print("  [PASS] Step 7.1: Received files live in Downloads/PyShare; the user's own files are never touched")
+
+    def _post(self, path, data, headers=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=json.dumps(data).encode(),
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        with urllib.request.urlopen(req, timeout=10) as res:
+            return json.loads(res.read())
+
+    def test_48_share_from_anywhere_without_copies(self):
+        """Files and folders are shared from where they are; removing one never deletes the original."""
+        home, put = self._own_home()
+        film = put("Videos", "film.mp4", text="film")
+        twin = put("Other", "film.mp4", text="other film")
+        put("Trip", "a.jpg"), put("Trip", "day 2", "b.jpg"), put("Trip", "desktop.ini"), put("Trip", "c.mp4.part")
+        result = main.share_paths([film, twin, os.path.join(home, "Trip"), film, os.path.join(home, "missing.txt")])
+        self.assertEqual((result["added"], result["already"]), (4, 0))
+        self.assertEqual(set(main.STAGED_FILES), {"film.mp4", "film (1).mp4", "Trip/a.jpg", "Trip/day 2/b.jpg"})
+        self.assertEqual(main.share_paths([film])["already"], 1)
+        self.assertFalse(os.path.exists(main.DOWNLOAD_DIR), "Something was copied")
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/download/film%20%281%29.mp4") as res:
+            self.assertEqual(res.read(), b"other film")
+
+        # Received and Shared may hold the same name: each list opens its own file
+        put("Downloads", "PyShare", "film.mp4", text="received film")
+        for query, expected in (("?folder=received", b"received film"), ("?folder=shared", b"film"), ("", b"film")):
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/view/film.mp4{query}") as res:
+                self.assertEqual(res.read(), expected, query)
+
+        # Remembered across a restart, without the files that are gone
+        with unittest.mock.patch.object(main, "SHARED_LIST_FILE", os.path.join(home, "AppData", "PyShare", "shared.json")):
+            main.save_shared_list()
+            os.remove(twin)
+            main.STAGED_FILES.clear()
+            main.load_shared_list()
+            self.assertEqual(set(main.STAGED_FILES), {"film.mp4", "Trip/a.jpg", "Trip/day 2/b.jpg"})
+
+        self._post("/api/delete", {"filename": "film.mp4", "folder": "shared"})
+        self.assertNotIn("film.mp4", main.STAGED_FILES)
+        self.assertTrue(os.path.isfile(film), "Removing from Shared deleted the original")
+
+        with unittest.mock.patch.object(main, "MAX_SHARED_FILES", 4):
+            for i in range(9):
+                put("Lots", f"{i}.txt")
+            self.assertTrue(main.share_paths([os.path.join(home, "Lots")])["full"])
+            self.assertEqual(len(main.STAGED_FILES), 4)
+        print("  [PASS] Step 7.2: Files and folders shared from anywhere, nothing copied, originals safe")
+
+    def test_49_one_receive_notice_per_batch(self):
+        """Files that arrive together give one popup with their real places; a program has no Open button."""
+        home, _ = self._own_home()
+        notices = []
+        url = f"http://127.0.0.1:{self.port}/"
+
+        def send(name):
+            req = urllib.request.Request(url, data=b"data", headers={"X-File-Name": name, "X-Upload-Batch": "b1", "X-Batch-Files": "4"})
+            urllib.request.urlopen(req, timeout=10).read()
+        with unittest.mock.patch.object(main, "DESKTOP_RECEIVED_HOOK", notices.append), \
+                unittest.mock.patch.object(main, "RECEIVED_QUIET_SECONDS", 0.5):
+            for i in range(4):
+                send(f"p{i}.jpg")
+                time.sleep(0.25)
+            deadline = time.time() + 5
+            while not notices and time.time() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.8)
+        self.assertEqual(len(notices), 1)
+        self.assertEqual([f["path"] for f in notices[0]["files"]],
+                         [os.path.join(home, "Downloads", "PyShare", f"p{i}.jpg") for i in range(4)])
+
+        import received_popup as popup
+        one = lambda name: {"from": "<b>Phone</b>", "folder": "C:\\Got", "files": [{"name": name, "path": os.path.join("C:\\Got", name)}]}
+        page = popup.render(one("__PATH__ & photo.jpg"))
+        self.assertIn('data-do="open_file"', page)
+        self.assertIn("__PATH__ &amp; photo.jpg", page)
+        self.assertNotIn("<b>Phone", page)
+        for name in ("setup.exe", "photo.jpg.LNK", "run.bat"):
+            self.assertNotIn('data-do="open_file"', popup.render(one(name)), f"{name} could be started from the popup")
+        self.assertIn("4 files", popup.render(notices[0]))
+        print("  [PASS] Step 7.3: One Receive complete popup per batch, programs can't be started from it")
+
+    def test_50_explorer_entry_and_hand_over(self):
+        """The right-click entry runs the small sender, which finds the running app the way handoff.py describes it."""
+        import handoff
+        read = lambda *parts: open(os.path.join(PROJECT_ROOT, *parts), encoding="utf-8").read()
+        iss, sender, gui = read("installer", "pyshare_installer.iss"), read("installer", "PyShareSend.cs"), read("backend", "app_gui.py")
+        for kind in ("*", "Directory"):
+            key = f'Subkey: "Software\\Classes\\{kind}\\shell\\PyShare'
+            self.assertIn(key + '\\command"; ValueType: string; ValueName: ""; ValueData: """{app}\\PyShareSend.exe"" --share ""%1"""', iss)
+            self.assertRegex(iss, re.escape(key) + r'";[^\n]*uninsdeletekey')
+        self.assertIn('AppMutex = @"' + re.search(r'MUTEX_NAME = "(.+)"', gui).group(1).replace("\\\\", "\\"), sender)
+        self.assertIn(re.search(r'WINDOW_TITLE = "(.+)"', gui).group(1).replace("\u2014", "\\u2014"), sender)
+        for text in (handoff.INSTANCE_FILE, "/api/share_paths", "X-PyShare-App"):
+            self.assertIn(text, sender)
+
+        home, put = self._own_home()
+        film = put("Videos", "film \u00e9.mp4")
+        self.assertEqual(handoff.paths_from_args(["--share", film, os.path.join(home, "gone.txt")]), [film])
+        with unittest.mock.patch.object(handoff, "app_data_dir", lambda: os.path.join(home, "AppData", "PyShare")), \
+                unittest.mock.patch.object(main, "APP_TOKEN", "secret-token"):
+            self.assertFalse(handoff.send_to_running([film], wait=0), "No app is running")
+            handoff.announce_instance(self.port, "secret-token")
+            self.assertTrue(handoff.send_to_running([film], wait=0))
+            deadline = time.time() + 5
+            while not main.STAGED_FILES and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual([i["path"] for i in main.STAGED_FILES.values()], [film])
+            handoff.forget_instance("another-token")
+            self.assertTrue(handoff.send_to_running([film], wait=0), "Removed another PyShare's file")
+            handoff.forget_instance("secret-token")
+            self.assertFalse(handoff.send_to_running([film], wait=0))
+        time.sleep(0.5)   # the second hand-over is still being collected
+        print("  [PASS] Step 7.4: Explorer's right-click entry reaches the running app")
 
 
 if __name__ == "__main__":
