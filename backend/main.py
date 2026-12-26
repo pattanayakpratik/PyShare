@@ -28,6 +28,9 @@ import pyperclip
 import re
 import secrets
 import ipaddress
+import hmac
+import ctypes
+import uuid
 try:
     import ifaddr
 except ImportError:
@@ -45,6 +48,11 @@ if sys.stderr and hasattr(sys.stderr, 'reconfigure'):
     except Exception:
         pass
 
+_backend_dir = os.path.dirname(os.path.abspath(__file__))
+if _backend_dir not in sys.path:
+    sys.path.insert(0, _backend_dir)
+from handoff import app_data_dir, write_json
+
 # --- GLOBAL CONFIGURATION ---
 START_PORT = 8010
 httpd = None
@@ -53,8 +61,10 @@ UPLOAD_DIR = ""    # Received from Clients (Client Uploads)
 DOWNLOAD_DIR = ""  # Shared by Host (Host Shared Files)
 ACTUAL_PORT = START_PORT
 zc = None
-APP_VERSION = "5.0.0"
+APP_VERSION = "5.1.0"
 DESKTOP_NOTIFY_HOOK = None
+DESKTOP_RECEIVED_HOOK = None  # Desktop app: shows the "Receive complete" popup for a finished batch
+APP_TOKEN = ""                # Desktop app: the secret later PyShare processes use to hand over files ("" = off)
 LAST_UPDATE_CHECK = {"timestamp": 0, "data": None}
 
 def format_file_size(size_bytes):
@@ -124,13 +134,31 @@ def check_for_updates():
 # --- PERSISTENT USER CONFIGURATION ---
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".pyshare_config.json")
 
+def get_downloads_folder():
+    """The user's real Downloads folder: on Windows it can be moved to another drive."""
+    if platform.system() == "Windows":
+        try:
+            folder_id = (ctypes.c_ubyte * 16).from_buffer_copy(uuid.UUID("{374DE290-123F-4565-9164-39C4925E467B}").bytes_le)
+            found = ctypes.c_wchar_p()
+            if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(folder_id), 0, None, ctypes.byref(found)) == 0:
+                path = found.value
+                ctypes.windll.ole32.CoTaskMemFree(found)
+                if path:
+                    return path
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Downloads")
+
+def get_old_storage_dir():
+    """Where older versions kept everything."""
+    return os.path.join(os.path.expanduser("~"), "Desktop", "PyShare_Files")
+
 def get_default_directories():
-    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-    base = os.path.join(desktop, "PyShare_Files")
+    downloads = get_downloads_folder()
     return {
-        "shared_dir": os.path.join(base, "Shared_Files"),
-        "received_dir": os.path.join(base, "Received_Files"),
-        "client_download_dir": os.path.join(os.path.expanduser("~"), "Downloads"),
+        "shared_dir": os.path.join(app_data_dir(), "Shared_Files"),
+        "received_dir": os.path.join(downloads, "PyShare"),
+        "client_download_dir": downloads,
         "theme": "dark",
         "window_width": 1240,
         "window_height": 780,
@@ -143,17 +171,58 @@ def get_default_directories():
         "host_name": ""
     }
 
+def same_path(a, b):
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+def path_inside(folder, path):
+    """True if path is the folder itself or something in it."""
+    folder, path = os.path.normcase(os.path.abspath(folder)), os.path.normcase(os.path.abspath(path))
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+def move_off_desktop(cfg, defaults):
+    """Older versions saved their Desktop folders in the config. Use the new places instead; folders the
+    user chose stay. Old received files are left where they are, and files still in the old Shared_Files stay shared."""
+    old = get_old_storage_dir()
+    if same_path(cfg.get("received_dir") or defaults["received_dir"], os.path.join(old, "Received_Files")):
+        cfg["received_dir"] = defaults["received_dir"]
+    old_shared = os.path.join(old, "Shared_Files")
+    shared = cfg.get("shared_dir") or defaults["shared_dir"]
+    if same_path(shared, old_shared) or same_path(shared, defaults["shared_dir"]):
+        cfg["shared_dir"] = old_shared if any(files for _, _, files in os.walk(old_shared)) else defaults["shared_dir"]
+    return cfg
+
 def load_app_config():
     defaults = get_default_directories()
+    cfg = dict(defaults)
     if os.path.isfile(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
                 if isinstance(saved, dict):
-                    defaults.update(saved)
+                    cfg.update(saved)
         except Exception:
             pass
-    return defaults
+    return move_off_desktop(cfg, defaults)
+
+def remove_empty_old_folders():
+    """Clear the old Desktop folder away once nothing of the user's is in it. rmdir refuses folders that hold anything."""
+    old = get_old_storage_dir()
+    old_bin = os.path.join(old, "bin")   # the tunnel tool: downloaded once, so take it along
+    if os.path.isdir(old_bin) and not os.path.exists(os.path.join(app_data_dir(), "bin")):
+        try:
+            shutil.move(old_bin, os.path.join(app_data_dir(), "bin"))
+        except OSError:
+            pass
+    try:
+        os.remove(os.path.join(old, "qrcode.png"))   # see remove_legacy_qr_file
+    except OSError:
+        pass
+    for path in (os.path.join(old, "Shared_Files"), os.path.join(old, "Received_Files"), old):
+        if not same_path(path, DOWNLOAD_DIR) and not same_path(path, UPLOAD_DIR):
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
 
 def save_app_config(cfg):
     try:
@@ -186,71 +255,66 @@ def set_custom_received_dir(path):
 
 def cleanup_sharing_files(delete_shared=False, delete_received=False, delete_config=True, custom_base_dir=None):
     """
-    Remove sharing folders and configuration upon uninstall if requested by user.
+    Remove PyShare's own folders and configuration upon uninstall if requested by user.
+    A folder the user picked may hold other files too, so it is always kept, and so are shared originals.
     Returns summary dict of deleted and preserved paths.
     """
-    cfg = load_app_config()
-    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-    default_base = os.path.join(desktop, "PyShare_Files")
-    base_dir = custom_base_dir or (BASE_DIR if (BASE_DIR and os.path.isdir(BASE_DIR)) else default_base)
-
-    shared_dir = os.path.join(base_dir, "Shared_Files") if custom_base_dir else cfg.get("shared_dir", os.path.join(base_dir, "Shared_Files"))
-    received_dir = os.path.join(base_dir, "Received_Files") if custom_base_dir else cfg.get("received_dir", os.path.join(base_dir, "Received_Files"))
-
     deleted = []
     preserved = []
 
-    # 1. Shared Files Cleanup
-    if delete_shared and os.path.isdir(shared_dir):
-        try:
-            shutil.rmtree(shared_dir, ignore_errors=True)
-            deleted.append(shared_dir)
-        except Exception as e:
-            preserved.append(f"{shared_dir} (Error: {e})")
-    elif os.path.isdir(shared_dir):
-        preserved.append(shared_dir)
+    def clear(path, delete):
+        if not os.path.isdir(path):
+            return
+        if delete:
+            shutil.rmtree(path, ignore_errors=True)
+        (preserved if os.path.isdir(path) else deleted).append(path)
 
-    # 2. Received Files Cleanup
-    if delete_received and os.path.isdir(received_dir):
-        try:
-            shutil.rmtree(received_dir, ignore_errors=True)
-            deleted.append(received_dir)
-        except Exception as e:
-            preserved.append(f"{received_dir} (Error: {e})")
-    elif os.path.isdir(received_dir):
-        preserved.append(received_dir)
+    if custom_base_dir:
+        base_dir = custom_base_dir
+        shared_dirs = [os.path.join(base_dir, "Shared_Files")]
+        received_dirs = [os.path.join(base_dir, "Received_Files")]
+    else:
+        cfg = load_app_config()
+        defaults = get_default_directories()
+        base_dir = get_old_storage_dir()
+        shared_dirs = [os.path.join(base_dir, "Shared_Files"), defaults["shared_dir"]]
+        received_dirs = [os.path.join(base_dir, "Received_Files"), defaults["received_dir"]]
+        for chosen, own in ((cfg["shared_dir"], shared_dirs), (cfg["received_dir"], received_dirs)):
+            if os.path.isdir(chosen) and not any(same_path(chosen, p) for p in own):
+                preserved.append(chosen)
 
-    # 3. Base Directory Cleanup
-    if (delete_shared and delete_received) and os.path.isdir(base_dir):
-        try:
-            shutil.rmtree(base_dir, ignore_errors=True)
-            deleted.append(base_dir)
-        except Exception:
-            pass
-    elif os.path.isdir(base_dir):
-        try:
-            if not os.listdir(base_dir):
-                os.rmdir(base_dir)
-                deleted.append(base_dir)
-        except Exception:
-            pass
+    for path in shared_dirs:
+        clear(path, delete_shared)
+    for path in received_dirs:
+        clear(path, delete_received)
 
-    # 4. Config File Cleanup
-    if delete_config and os.path.isfile(CONFIG_FILE):
-        try:
-            os.remove(CONFIG_FILE)
-            deleted.append(CONFIG_FILE)
-        except Exception:
-            pass
+    # What is left of the base folder: everything if the user wants it gone, else only when it is empty
+    if delete_shared and delete_received:
+        clear(base_dir, True)
+    elif os.path.isdir(base_dir) and not os.listdir(base_dir):
+        clear(base_dir, True)
 
-    # 5. Temporary Directory Cleanup
-    temp_dir = os.path.join(tempfile.gettempdir(), "PyShare_Files")
-    if os.path.isdir(temp_dir):
-        try:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-            deleted.append(temp_dir)
-        except Exception:
-            pass
+    if delete_config:
+        if os.path.isfile(CONFIG_FILE):
+            try:
+                os.remove(CONFIG_FILE)
+                deleted.append(CONFIG_FILE)
+            except Exception:
+                pass
+        if not custom_base_dir:
+            for name in (SHARED_LIST_NAME, "instance.json"):
+                try:
+                    os.remove(os.path.join(app_data_dir(), name))
+                except OSError:
+                    pass
+            clear(os.path.join(app_data_dir(), "bin"), True)
+            try:
+                os.rmdir(app_data_dir())
+            except OSError:
+                pass
+
+    # Temporary Directory Cleanup
+    clear(os.path.join(tempfile.gettempdir(), "PyShare_Files"), True)
 
     return {"deleted": deleted, "preserved": preserved}
 
@@ -398,16 +462,17 @@ def get_cloudflared_path():
     if cf:
         return cf
     bin_name = "cloudflared.exe" if platform.system() == "Windows" else "cloudflared"
-    desktop_bin = os.path.join(os.path.expanduser("~"), "Desktop", "PyShare_Files", "bin", bin_name)
-    if os.path.exists(desktop_bin):
-        return desktop_bin
+    own_bin = os.path.join(app_data_dir(), "bin", bin_name)
+    for known in (own_bin, os.path.join(get_old_storage_dir(), "bin", bin_name)):
+        if os.path.exists(known):
+            return known
     local_bin = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", bin_name)
     root_bin = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", bin_name)
     if os.path.exists(root_bin):
         return root_bin
     if os.path.exists(local_bin):
         return local_bin
-    return desktop_bin
+    return own_bin
 
 def get_cloudflared_target(sys_plat=None, sys_arch=None):
     """Determine the cloudflared release binary filename and URL for any OS and architecture."""
@@ -892,6 +957,19 @@ def open_folder(path):
     except Exception:
         pass
 
+def reveal_in_folder(path):
+    """Open the file's folder with the file selected."""
+    try:
+        if platform.system() == "Windows":
+            # A Windows file name can't contain quotes, so the path can't end the argument early
+            subprocess.Popen(f'explorer.exe /select,"{os.path.normpath(path)}"')
+        elif platform.system() == "Darwin":
+            subprocess.Popen(["open", "-R", path])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(path)])
+    except Exception:
+        pass
+
 def get_category(ext):
     ext = ext.lower().lstrip('.')
     if ext in ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'ico', 'avif', 'heic', 'heif']:
@@ -1094,97 +1172,158 @@ def list_dir(path):
 STAGED_FILES = {}  # filename -> dict(name, path, size, mtime, category, ext)
 STAGED_LOCK = threading.RLock()
 
-def get_unique_staged_name(filepath):
-    """Return a unique staging display name to prevent collision between files with identical names from different folders."""
+SHARED_LIST_NAME = "shared.json"
+SHARED_LIST_FILE = None       # Set when PyShare runs for real: remembers what is shared across restarts
+MAX_SHARED_FILES = 5000       # Sharing a whole drive by mistake must not freeze every connected phone
+SKIPPED_IN_FOLDERS = {"desktop.ini", "thumbs.db", ".ds_store"}
+
+def get_unique_staged_name(filepath, name=None):
+    """Return a unique display name to prevent collision between files with identical names from different folders."""
     abs_path = os.path.abspath(filepath)
-    fn = os.path.basename(abs_path)
-    base, ext = os.path.splitext(fn)
-    candidate = fn
+    name = name or os.path.basename(abs_path)
+    base, ext = os.path.splitext(name)
+
+    def taken(candidate):
+        if candidate in STAGED_FILES:
+            return not same_path(STAGED_FILES[candidate]["path"], abs_path)
+        own_copy = os.path.join(DOWNLOAD_DIR, candidate) if DOWNLOAD_DIR else ""
+        return bool(own_copy) and os.path.isfile(own_copy) and not same_path(own_copy, abs_path)
+
+    candidate = name
     counter = 1
     with STAGED_LOCK:
-        while candidate in STAGED_FILES and STAGED_FILES[candidate]["path"] != abs_path:
+        while taken(candidate):
             candidate = f"{base} ({counter}){ext}"
             counter += 1
     return candidate
+
+def _stage(filepath, name):
+    """Put one file in the registry. Call with STAGED_LOCK held."""
+    stat = os.stat(filepath)
+    ext = os.path.splitext(name)[1]
+    STAGED_FILES[name] = {
+        "name": name,
+        "path": filepath,
+        "size": stat.st_size,
+        "mtime": int(stat.st_mtime),
+        "category": get_category(ext),
+        "ext": ext.lstrip('.').lower()
+    }
+
+def save_shared_list():
+    if not SHARED_LIST_FILE:
+        return
+    with STAGED_LOCK:
+        # Copies in the shared folder are listed from the folder itself
+        entries = [{"path": i["path"], "name": i["name"]} for i in STAGED_FILES.values() if not path_inside(DOWNLOAD_DIR, i["path"])]
+        try:
+            write_json(SHARED_LIST_FILE, entries)
+        except OSError as e:
+            print(f"[*] Could not save the shared list: {e}")
+
+def load_shared_list():
+    """Share again what was shared when PyShare closed. Files that are gone are left out."""
+    try:
+        with open(SHARED_LIST_FILE, encoding="utf-8") as f:
+            entries = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return
+    with STAGED_LOCK:
+        for entry in entries if isinstance(entries, list) else []:
+            try:
+                if os.path.isfile(entry["path"]):
+                    _stage(entry["path"], get_unique_staged_name(entry["path"], entry["name"]))
+            except (OSError, KeyError, TypeError):
+                pass
 
 def stage_file(filepath):
     """Register a specific file to share without duplicating it on disk."""
     if not filepath or not os.path.isfile(filepath):
         return False
     abs_path = os.path.abspath(filepath)
-    fn = get_unique_staged_name(abs_path)
     try:
-        stat = os.stat(abs_path)
-        ext = os.path.splitext(fn)[1]
         with STAGED_LOCK:
-            STAGED_FILES[fn] = {
-                "name": fn,
-                "path": abs_path,
-                "size": stat.st_size,
-                "mtime": int(stat.st_mtime),
-                "category": get_category(ext),
-                "ext": ext.lstrip('.').lower()
-            }
+            _stage(abs_path, get_unique_staged_name(abs_path))
+        save_shared_list()
         broadcast_sse("files", get_files_data())
         return True
     except Exception as e:
         print(f"[*] Could not stage file {filepath}: {e}")
         return False
 
-def stage_files(filepaths):
-    """Register multiple files or directories recursively."""
-    added = 0
+def share_paths(paths):
+    """Share files and whole folders from where they are. A folder's files are listed as Folder/sub/name.
+    Tells the Host's screen and the activity log, and returns what happened."""
+    found = []   # (path, name)
+    full = False
+    for path in dict.fromkeys(os.path.abspath(p) for p in paths if p):
+        if os.path.isfile(path):
+            found.append((path, os.path.basename(path)))
+        elif os.path.isdir(path):
+            top = os.path.dirname(path)
+            for root, dirs, files in os.walk(path):
+                dirs.sort(key=str.lower)
+                for f in sorted(files, key=str.lower):
+                    if f.lower() in SKIPPED_IN_FOLDERS or f.endswith(('.part', '.tmp')):
+                        continue
+                    fp = os.path.join(root, f)
+                    found.append((fp, os.path.relpath(fp, top).replace('\\', '/')))
+                if len(found) > MAX_SHARED_FILES:
+                    break
+        if len(found) > MAX_SHARED_FILES:
+            break
+
+    names, already = [], 0
     with STAGED_LOCK:
-        for p in filepaths:
-            if not p:
+        shared = {os.path.normcase(item["path"]) for item in STAGED_FILES.values()}
+        for path, name in found:
+            if os.path.normcase(path) in shared:
+                already += 1
                 continue
-            abs_p = os.path.abspath(p)
-            if os.path.isfile(abs_p):
-                fn = get_unique_staged_name(abs_p)
-                try:
-                    stat = os.stat(abs_p)
-                    ext = os.path.splitext(fn)[1]
-                    STAGED_FILES[fn] = {
-                        "name": fn,
-                        "path": abs_p,
-                        "size": stat.st_size,
-                        "mtime": int(stat.st_mtime),
-                        "category": get_category(ext),
-                        "ext": ext.lstrip('.').lower()
-                    }
-                    added += 1
-                except Exception:
-                    pass
-            elif os.path.isdir(abs_p):
-                for root, _, files in os.walk(abs_p):
-                    for f in files:
-                        if f.endswith('.part') or f.endswith('.tmp'):
-                            continue
-                        fp = os.path.join(root, f)
-                        fn = get_unique_staged_name(fp)
-                        try:
-                            stat = os.stat(fp)
-                            ext = os.path.splitext(f)[1]
-                            STAGED_FILES[fn] = {
-                                "name": fn,
-                                "path": fp,
-                                "size": stat.st_size,
-                                "mtime": int(stat.st_mtime),
-                                "category": get_category(ext),
-                                "ext": ext.lstrip('.').lower()
-                            }
-                            added += 1
-                        except Exception:
-                            pass
-    if added > 0:
+            if len(STAGED_FILES) >= MAX_SHARED_FILES:
+                full = True
+                break
+            try:
+                name = get_unique_staged_name(path, name)
+                _stage(path, name)
+                shared.add(os.path.normcase(path))
+                names.append(name)
+            except OSError:
+                pass   # no permission, or gone in the meantime
+    if names:
+        save_shared_list()
+        add_event(f"Added to Shared: {names[0]}" if len(names) == 1 else f"Added to Shared: {len(names)} files")
         broadcast_sse("files", get_files_data())
-    return added
+    result = {"added": len(names), "already": already, "name": names[0] if names else "", "full": full, "limit": MAX_SHARED_FILES}
+    broadcast_sse("shared_paths", result)
+    return result
+
+# Explorer starts one process per selected file: collect their calls for a moment and share everything at once
+_handed_over = []
+_handed_over_timer = None
+_handed_over_lock = threading.Lock()
+
+def queue_shared_paths(paths, delay=0.4):
+    global _handed_over_timer
+    def share_all():
+        with _handed_over_lock:
+            batch, _handed_over[:] = list(_handed_over), []
+        if batch:
+            share_paths(batch)
+    with _handed_over_lock:
+        _handed_over.extend(paths)
+        if _handed_over_timer:
+            _handed_over_timer.cancel()
+        _handed_over_timer = threading.Timer(delay, share_all)
+        _handed_over_timer.daemon = True
+        _handed_over_timer.start()
 
 def unstage_file(filename):
     """Remove a file from the shared list (does NOT delete original file from disk)."""
     with STAGED_LOCK:
         removed = STAGED_FILES.pop(filename, None)
     if removed:
+        save_shared_list()
         broadcast_sse("files", get_files_data())
         return True
     return False
@@ -1193,6 +1332,7 @@ def clear_staged_files():
     """Unstage all shared files."""
     with STAGED_LOCK:
         STAGED_FILES.clear()
+    save_shared_list()
     broadcast_sse("files", get_files_data())
 
 def get_staged_files():
@@ -1206,20 +1346,68 @@ def get_staged_files():
                 STAGED_FILES.pop(fn, None)
         return list(valid)
 
+def get_shared_items():
+    """Everything in Shared: files shared from where they are, then the ones copied into the shared folder."""
+    items = get_staged_files()
+    paths = {os.path.normcase(item["path"]) for item in items}
+    names = {item["name"] for item in items}
+    return items + [item for item in list_dir(DOWNLOAD_DIR)
+                    if os.path.normcase(item["path"]) not in paths and item["name"] not in names]
+
 def get_files_data():
-    staged = get_staged_files()
-    staged_paths = {os.path.abspath(item["path"]) for item in staged if "path" in item}
-    staged_names = {item["name"] for item in staged}
-    for item in list_dir(DOWNLOAD_DIR):
-        if os.path.abspath(item["path"]) not in staged_paths and item["name"] not in staged_names:
-            staged.append(item)
-    client_files = list_dir(UPLOAD_DIR)
+    # Phones get this too, and the folders on this PC are none of their business: no "path"
+    public = lambda items: [{k: v for k, v in item.items() if k != "path"} for item in items]
+    shared = get_shared_items()
+    for item, listed in zip(shared, host_files := public(shared)):
+        listed["copy"] = path_inside(DOWNLOAD_DIR, item["path"])   # removing it deletes a file (see /api/delete)
+    client_files = public(list_dir(UPLOAD_DIR))
     return {
-        "host": staged,
+        "host": host_files,
         "client": client_files,
-        "pc": staged,
+        "pc": host_files,
         "mobile": client_files
     }
+
+# --- RECEIVE COMPLETE ---
+# Phones send a selection file by file. Collect them per sender and tell the desktop once, when nothing follows.
+RECEIVED_QUIET_SECONDS = 1.5
+_received_files = {}   # sender IP -> {"from", "files": [{"name", "path", "size"}]}
+_received_lock = threading.Lock()
+
+def note_received(client_ip, sender, name, path, size):
+    with _received_lock:
+        batch = _received_files.setdefault(client_ip, {"from": sender, "files": [], "last": 0})
+        batch["files"].append({"name": name, "path": path, "size": size})
+        batch["last"] = time.monotonic()
+        first = len(batch["files"]) == 1
+    if first:
+        threading.Thread(target=_announce_received, args=(client_ip,), daemon=True).start()
+
+def _announce_received(client_ip):
+    while True:
+        time.sleep(0.2)
+        with state_lock:
+            busy = any(t["batch"].startswith(f"{client_ip}|") for t in upload_status.values())
+        with _received_lock:
+            batch = _received_files[client_ip]
+            if busy:
+                batch["last"] = time.monotonic()
+            if busy or time.monotonic() - batch["last"] < RECEIVED_QUIET_SECONDS:
+                continue
+            del _received_files[client_ip]
+        break
+    files = [f for f in batch["files"] if os.path.isfile(f["path"])]
+    if not files:
+        return
+    if DESKTOP_RECEIVED_HOOK:
+        try:
+            DESKTOP_RECEIVED_HOOK({"from": batch["from"], "files": files, "folder": UPLOAD_DIR})
+            return
+        except Exception as e:
+            print(f"[*] Receive popup notice: {e}")
+    what = files[0]["name"] if len(files) == 1 else f"{len(files)} files"
+    size = format_file_size(sum(f["size"] for f in files))
+    trigger_desktop_notification("PyShare — Receive complete", f"{what} ({size})\n{os.path.dirname(files[0]['path'])}")
 
 # --- REQUEST HANDLER ---
 def get_asset_dir():
@@ -1505,8 +1693,9 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def get_file_path(self, filename):
-        if not filename or filename.endswith('.part') or filename.endswith('.tmp'):
+    def get_file_path(self, filename, folder=None):
+        """The file on disk behind a listed name. folder="received" skips Shared, where the same name may exist."""
+        if not filename:
             return None
 
         clean_fn = urllib.parse.unquote(filename).replace('\\', '/').lstrip('/')
@@ -1515,21 +1704,18 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
             return None
 
         # 1. Check Staged Files (Direct Staging: Zero-RAM copy, stream direct from original path)
-        with STAGED_LOCK:
-            if clean_fn in STAGED_FILES:
-                fp = STAGED_FILES[clean_fn]["path"]
-                if os.path.isfile(fp):
-                    return fp
-            base_fn = os.path.basename(clean_fn)
-            if base_fn in STAGED_FILES:
-                fp = STAGED_FILES[base_fn]["path"]
-                if os.path.isfile(fp):
-                    return fp
+        if folder != 'received':
+            with STAGED_LOCK:
+                for name in (clean_fn, os.path.basename(clean_fn)):
+                    if name in STAGED_FILES and os.path.isfile(STAGED_FILES[name]["path"]):
+                        return STAGED_FILES[name]["path"]
+        if clean_fn.endswith('.part') or clean_fn.endswith('.tmp'):
+            return None   # unfinished uploads
 
         # 2. Check Shared Directory
         safe_download_dir = os.path.abspath(DOWNLOAD_DIR)
         dl_fp = os.path.abspath(os.path.join(safe_download_dir, clean_fn))
-        if os.path.commonpath([safe_download_dir, dl_fp]) == safe_download_dir and os.path.isfile(dl_fp): 
+        if os.path.commonpath([safe_download_dir, dl_fp]) == safe_download_dir and os.path.isfile(dl_fp) and folder != 'received':
             return dl_fp
 
         # 3. Check Received Directory
@@ -1540,7 +1726,7 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
 
         # 4. Fallback search by basename inside Shared and Received directories
         base_fn = os.path.basename(clean_fn)
-        for base_dir in (safe_download_dir, safe_upload_dir):
+        for base_dir in (safe_upload_dir,) if folder == 'received' else (safe_download_dir, safe_upload_dir):
             for root, _, files in os.walk(base_dir):
                 if base_fn in files:
                     cand = os.path.abspath(os.path.join(root, base_fn))
@@ -2074,12 +2260,18 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
             query = urllib.parse.urlparse(self.path).query
             params = urllib.parse.parse_qs(query)
             folder_type = params.get('folder', [''])[0]
-            target_path = BASE_DIR
-            if folder_type == 'received': 
-                target_path = UPLOAD_DIR
-            elif folder_type == 'shared': 
-                target_path = DOWNLOAD_DIR
-            open_folder(target_path)
+            name = params.get('file', [''])[0]
+            if name:   # show one listed file in its folder, wherever that is
+                items = list_dir(UPLOAD_DIR) if folder_type == 'received' else get_shared_items()
+                path = next((item["path"] for item in items if item["name"] == name), None)
+                if not path:
+                    self.send_error(404, "File not found")
+                    return
+                reveal_in_folder(path)
+            else:
+                target_path = DOWNLOAD_DIR if folder_type == 'shared' else UPLOAD_DIR
+                os.makedirs(target_path, exist_ok=True)
+                open_folder(target_path)
             self.send_text("Opened")
             return
 
@@ -2111,20 +2303,7 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
                                 rel_p = os.path.relpath(abs_p, target_dir)
                                 files_to_pack.append((abs_p, rel_p))
                 else:
-                    # Shared files: prefer STAGED_FILES if any
-                    with STAGED_LOCK:
-                        if STAGED_FILES:
-                            for fn, item in STAGED_FILES.items():
-                                if os.path.isfile(item["path"]):
-                                    files_to_pack.append((item["path"], fn))
-                    if not files_to_pack and os.path.exists(DOWNLOAD_DIR):
-                        for root, _, files in os.walk(DOWNLOAD_DIR):
-                            for file in files:
-                                if file.endswith('.part') or file.endswith('.tmp'):
-                                    continue
-                                abs_p = os.path.join(root, file)
-                                rel_p = os.path.relpath(abs_p, DOWNLOAD_DIR)
-                                files_to_pack.append((abs_p, rel_p))
+                    files_to_pack = [(item["path"], item["name"]) for item in get_shared_items()]
 
                 if not files_to_pack:
                     self.send_error(404, "No files found to archive")
@@ -2175,7 +2354,8 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
             raw_fn = urllib.parse.unquote(raw_path)
             fn = os.path.basename(raw_fn)
             
-            fp = self.get_file_path(raw_path) or self.get_file_path(raw_fn) or self.get_file_path(fn)
+            folder = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get('folder', [None])[0]
+            fp = self.get_file_path(raw_path, folder) or self.get_file_path(raw_fn, folder) or self.get_file_path(fn, folder)
             if not fp or not os.path.isfile(fp):
                 self.send_error(404, "File not found")
                 return
@@ -2590,6 +2770,25 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json({"status": TUNNEL_STATUS, "url": TUNNEL_URL})
             return
 
+        # Files handed over by another PyShare process on this PC (Explorer's "Share with PyShare").
+        # It names files by path, so being the Host is not enough: only a process that can read the secret may.
+        if self.path == '/api/share_paths':
+            token = self.headers.get("X-PyShare-App", "")
+            if not (APP_TOKEN and self.is_host_client() and hmac.compare_digest(token.encode(), APP_TOKEN.encode())):
+                self.send_error(403, "Forbidden")
+                return
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                paths = json.loads(self.rfile.read(length).decode('utf-8'))["paths"] if length <= 1048576 else None
+            except (ValueError, KeyError, TypeError):
+                paths = None
+            if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+                self.send_error(400, "Bad Request")
+                return
+            queue_shared_paths(paths)
+            self.send_json({"status": "ok"})
+            return
+
         # Update Host Settings (/api/settings - Host Only)
         if self.path == '/api/settings':
             if not self.is_host_client():
@@ -2779,7 +2978,9 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
                     staged_info = STAGED_FILES.get(target_key, {})
                     staged_path = staged_info.get("path", "")
                     unstage_file(target_key)
-                    if staged_path and os.path.isfile(staged_path) and os.path.commonpath([os.path.abspath(DOWNLOAD_DIR), os.path.abspath(staged_path)]) == os.path.abspath(DOWNLOAD_DIR):
+                    # Only a copy PyShare made itself is deleted; an original stays where it is.
+                    # (commonpath would fail here for a file on another drive)
+                    if staged_path and os.path.isfile(staged_path) and path_inside(DOWNLOAD_DIR, staged_path):
                         try:
                             os.remove(staged_path)
                         except Exception:
@@ -2800,9 +3001,12 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
                     os.remove(target_fp)
                     parent_d = os.path.dirname(target_fp)
                     if parent_d != safe_target_dir:
+                        # Folders left empty go too, but never the Received/Shared folder itself or anything above it
                         try:
-                            os.removedirs(parent_d)
-                        except Exception:
+                            while parent_d != safe_target_dir and path_inside(safe_target_dir, parent_d):
+                                os.rmdir(parent_d)
+                                parent_d = os.path.dirname(parent_d)
+                        except OSError:
                             pass
                     add_event(f"Deleted: {clean_fn or fn}")
                     broadcast_sse("files", get_files_data())
@@ -3069,7 +3273,10 @@ class FinalFileHandler(http.server.SimpleHTTPRequestHandler):
             msg = f"Added to Shared: {actual_fn}" if is_host_upload else f"File received: {actual_fn}"
             add_event(msg)
             if not is_host_upload:
-                trigger_desktop_notification("PyShare — File Received", f"Received: {actual_fn} ({format_file_size(total_size)})")
+                with state_lock:
+                    sess = SESSIONS.get(self.get_session_token())
+                sender = sess.get("nickname") or "" if isinstance(sess, dict) else ""
+                note_received(client_ip, sender, actual_fn, out_path, total_size)
             
             # Broadcast updated file lists immediately across all connected devices
             broadcast_sse("files", get_files_data())
@@ -3146,7 +3353,7 @@ def apply_saved_settings(cfg):
         HOST_NAME = clean_host_name(cfg.get("host_name", ""))
 
 def start_server():
-    global BASE_DIR, UPLOAD_DIR, DOWNLOAD_DIR, httpd, ACTUAL_PORT, zc
+    global BASE_DIR, UPLOAD_DIR, DOWNLOAD_DIR, httpd, ACTUAL_PORT, zc, SHARED_LIST_FILE
 
     print("\n" + "="*45)
     print("[*] Starting PyShare...")
@@ -3169,7 +3376,10 @@ def start_server():
             os.makedirs(UPLOAD_DIR, exist_ok=True)
             os.makedirs(DOWNLOAD_DIR, exist_ok=True)
             BASE_DIR = fallback_base
-            print(f"[*] Desktop storage restricted ({e}). Using fallback storage: {BASE_DIR}")
+            print(f"[*] Storage restricted ({e}). Using fallback storage: {BASE_DIR}")
+        remove_empty_old_folders()
+        SHARED_LIST_FILE = os.path.join(app_data_dir(), SHARED_LIST_NAME)
+        load_shared_list()
     except Exception as e:
         print(f"[!] Storage Directory Initialization Warning: {e}")
 
@@ -3213,7 +3423,7 @@ def start_server():
         print(f"[*] mDNS Broadcast Notice: {e}")
 
     print(f"[+] PyShare Server Live at: {url}")
-    print(f"[+] Local Storage: {BASE_DIR}")
+    print(f"[+] Received files: {UPLOAD_DIR}")
     add_event("Server started. Ready for connections.")
     print("="*45 + "\n")
     
