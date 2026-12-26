@@ -58,7 +58,9 @@ a = Analysis(
         'pystray',
         'pystray._win32',
         'six',
-        'main'
+        'main',
+        'handoff',
+        'received_popup'
     ] + webview_submodules,
     hookspath=[],
     hooksconfig={},
