@@ -401,14 +401,16 @@ function handleFiles(files) {
 function setupDragDrop() {
     const dropZone = document.getElementById('dropZone');
     if (!dropZone) return;
+    const isChatDrop = (e) => !!(document.getElementById('clipboardModal')?.classList.contains('open')
+        || (document.getElementById('hubClipPane')?.classList.contains('active') && e.target.closest?.('#hubClipPane')));
     watchFileDrops({
         target: () => window.isHostSession === true
             ? { zone: dropZone, title: 'Drop to share', text: 'Connected devices will be able to download them' }
             : { zone: dropZone, title: 'Drop to send to the host', text: 'Files are saved on the host computer' },
+        // The app window shares the originals without copying them (host_scripts.js)
+        takeOver: (e) => !isChatDrop(e) && window.handleNativeDrop?.() === true,
         onFiles: (files, e) => {
-            const chatOpen = (document.getElementById('clipboardModal')?.classList.contains('open'))
-                || (document.getElementById('hubClipPane')?.classList.contains('active') && e.target.closest?.('#hubClipPane'));
-            if (chatOpen) {
+            if (isChatDrop(e)) {
                 files.forEach(f => uploadChatAttachment(f));
             } else if (window.handleFilesCustom) {
                 window.handleFilesCustom(files);
@@ -474,7 +476,7 @@ function renderFileList(files, elementId, emptyMsg, folderType) {
         const icon = getSmartIcon(f.category, f.ext);
         const size = formatSize(f.size);
         const encName = encodeURIComponent(f.name);
-        const previewAttrs = `data-action="openPreview" data-name="${escapeHtml(f.name)}" data-category="${escapeHtml(f.category)}" data-size="${Number(f.size) || 0}"`;
+        const previewAttrs = `data-action="openPreview" data-name="${escapeHtml(f.name)}" data-category="${escapeHtml(f.category)}" data-size="${Number(f.size) || 0}" data-folder="${escapeHtml(folderType)}"`;
 
         const age = formatRelativeTime(f.mtime);
         const catClass = /^[a-z]+$/.test(f.category || '') ? `cat-${f.category}` : '';
@@ -488,7 +490,9 @@ function renderFileList(files, elementId, emptyMsg, folderType) {
             </div>
             <div class="file-actions">
                 <button class="action-circle-btn" ${previewAttrs} title="Preview"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>
-                <a href="/download/${encName}" class="action-circle-btn" title="Download"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></a>
+                ${isHost
+                    ? `<button class="action-circle-btn" data-action="showInFolder" data-name="${escapeHtml(f.name)}" data-folder="${escapeHtml(folderType)}" title="Show in folder" aria-label="Show ${escapeHtml(f.name)} in its folder"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></button>`
+                    : `<a href="/download/${encName}?folder=${folderType}" class="action-circle-btn" title="Download"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></a>`}
                 ${isHost ? `<button class="action-circle-btn btn-del" data-action="deleteFile" data-name="${escapeHtml(f.name)}" data-folder="${escapeHtml(folderType)}" title="Delete"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>` : ''}
             </div>
         </li>`;
@@ -496,7 +500,7 @@ function renderFileList(files, elementId, emptyMsg, folderType) {
 }
 
 // --- MEDIA PREVIEW LIGHTBOX MODAL ---
-async function openPreview(filename, category, size) {
+async function openPreview(filename, category, size, folder) {
     const modal = document.getElementById('previewModal');
     const title = document.getElementById('previewModalTitle');
     const body = document.getElementById('previewModalBody');
@@ -504,18 +508,19 @@ async function openPreview(filename, category, size) {
     if (!modal || !body) return;
 
     title.innerText = filename;
-    dlBtn.href = `/download/${encodeURIComponent(filename)}`;
+    const fileRef = `${encodeURIComponent(filename)}?folder=${folder}`;   // Shared and Received can hold the same name
+    dlBtn.href = `/download/${fileRef}`;
     body.innerHTML = '<div style="color:var(--text-sub);">Loading preview...</div>';
     modal.classList.add('open');
 
-    const fileUrl = `/view/${encodeURIComponent(filename)}`;
+    const fileUrl = `/view/${fileRef}`;
 
     if (category === 'image') {
         body.innerHTML = `<img src="${fileUrl}" alt="${escapeHtml(filename)}">`;
         // Some formats (e.g. iPhone HEIC photos) can't be decoded by most browsers
         body.querySelector('img').addEventListener('error', () => {
             body.innerHTML = previewUnavailableHtml(filename, size,
-                "This browser can't display this image format (common for iPhone HEIC photos). Download it to view.");
+                "This browser can't display this image format (common for iPhone HEIC photos). Download it to view.", fileUrl);
         }, { once: true });
     } else if (category === 'video') {
         body.innerHTML = `
@@ -573,7 +578,7 @@ async function openPreview(filename, category, size) {
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const bytes = new Uint8Array(await res.arrayBuffer());
             if (bytes.subarray(0, 8192).includes(0)) {
-                body.innerHTML = previewUnavailableHtml(filename, size, "This looks like a binary file, so it can't be shown as text.");
+                body.innerHTML = previewUnavailableHtml(filename, size, "This looks like a binary file, so it can't be shown as text.", fileUrl);
                 return;
             }
             const text = new TextDecoder('utf-8').decode(bytes);
@@ -585,16 +590,15 @@ async function openPreview(filename, category, size) {
                 </div>
                 <pre id="previewTextContent"><code>${escapeHtml(text)}</code></pre>`;
         } catch (e) {
-            body.innerHTML = previewUnavailableHtml(filename, size, 'Could not load the text preview.');
+            body.innerHTML = previewUnavailableHtml(filename, size, 'Could not load the text preview.', fileUrl);
         }
     } else {
-        body.innerHTML = previewUnavailableHtml(filename, size, '');
+        body.innerHTML = previewUnavailableHtml(filename, size, '', fileUrl);
     }
 }
 
 // Fallback card for files that can't be previewed inline
-function previewUnavailableHtml(filename, size, reason) {
-    const fileUrl = `/view/${encodeURIComponent(filename)}`;
+function previewUnavailableHtml(filename, size, reason, fileUrl) {
     return `
         <div class="preview-unavailable">
             <div style="margin-bottom:12px;"><svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="13 2 13 9 20 9"/></svg></div>
@@ -930,10 +934,11 @@ document.addEventListener('focusin', (e) => {
 // --- HOST ACTIONS ---
 function deleteFile(filename, folder) {
     const isShared = folder === 'shared';
+    const file = isShared ? pcFiles.find(f => f.name === filename) : null;
     showPyShareConfirm({
         title: isShared ? 'Remove from Shared?' : 'Delete this file?',
         message: isShared
-            ? `"${filename}" will no longer be available to connected devices.`
+            ? `"${filename}" will no longer be available to connected devices.${file?.copy ? ' PyShare\'s copy of it is deleted.' : ' The file itself stays where it is on this PC.'}`
             : `"${filename}" will be permanently deleted from the Received folder on this PC.`,
         confirmText: isShared ? 'Remove' : 'Delete',
         isDanger: true,
@@ -1060,12 +1065,16 @@ registerActions({
     renameDevice: () => { promptRenameDevice(); closeMenu(); },
 
     // Files
-    pickFiles: (el) => document.getElementById(el.dataset.target).click(),
+    pickFiles: (el) => window.pickNatively?.(el.dataset.target) || document.getElementById(el.dataset.target).click(),
     sendToHost: (el) => handleFiles(el.files),
     refreshFiles: () => loadFiles(),
     filterShared: () => renderPCFiles(),
     filterReceived: () => renderMobileFiles(),
-    openPreview: (el, e) => { e.preventDefault(); openPreview(el.dataset.name, el.dataset.category, Number(el.dataset.size) || 0); },
+    openPreview: (el, e) => { e.preventDefault(); openPreview(el.dataset.name, el.dataset.category, Number(el.dataset.size) || 0, el.dataset.folder); },
+    showInFolder: async (el) => {
+        const res = await fetch(`/api/open?folder=${encodeURIComponent(el.dataset.folder)}&file=${encodeURIComponent(el.dataset.name)}`).catch(() => null);
+        if (!res?.ok) showToast('This file is no longer there', 'warning');
+    },
     deleteFile: (el) => deleteFile(el.dataset.name, el.dataset.folder),
     cancelUpload: (el) => uploadManager.cancelItem(el.dataset.uploadId),
     cancelAllTransfers: () => uploadManager.cancelAll(),
