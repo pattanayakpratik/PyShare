@@ -6,6 +6,9 @@ Run with no arguments to start the Native Desktop GUI:
 
 Or pass '--server', '--headless', or '--no-gui' to run the Headless Web Server:
     python run.py --server
+
+Files and folders on the command line are shared right away (in the PyShare that already runs, if there is one):
+    python run.py --share "C:\\Videos\\holiday.mp4"
 """
 import sys
 import os
@@ -24,7 +27,7 @@ def main_launcher():
         delete_files = "--delete-files" in sys.argv
         if not delete_files and sys.stdin.isatty():
             try:
-                ans = input("Do you want to delete shared and received files (PyShare_Files)? [y/N]: ").strip().lower()
+                ans = input("Do you want to delete the files PyShare received (Downloads/PyShare) and its copies of shared files? [y/N]: ").strip().lower()
                 delete_files = ans in ('y', 'yes')
             except Exception:
                 delete_files = False
@@ -33,7 +36,7 @@ def main_launcher():
                 import ctypes
                 res = ctypes.windll.user32.MessageBoxW(
                     None,
-                    "Do you want to delete all shared and received files in PyShare_Files?",
+                    "Do you want to delete the files PyShare received (Downloads\\PyShare) and its copies of shared files? Files you shared stay where they are.",
                     "PyShare Uninstall",
                     0x00000004 | 0x00000020 | 0x00000100
                 )
@@ -61,7 +64,8 @@ def main_launcher():
 
     try:
         import app_gui
-        app_gui.start_native_app()
+        import handoff
+        app_gui.start_native_app(handoff.paths_from_args(sys.argv[1:]))
     except (ImportError, Exception) as e:
         print(f"[*] Native GUI engine unavailable ({e}).")
         print("[*] Starting PyShare in Web Server mode...")
