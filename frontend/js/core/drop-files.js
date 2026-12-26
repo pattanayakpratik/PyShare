@@ -45,8 +45,9 @@ export async function extractFiles(dataTransfer) {
 /**
  * Accept drops on the whole page, with a full-window note saying what will happen.
  * target() returns { zone, title, text } (zone: the drop zone to highlight), or null when a drop does nothing.
+ * takeOver(e) may handle a drop itself (return true): its files are then not read.
  */
-export function watchFileDrops({ target, onFiles }) {
+export function watchFileDrops({ target, onFiles, takeOver }) {
     let overlay = null;
     let zone = null;
     let depth = 0;
@@ -91,7 +92,7 @@ export function watchFileDrops({ target, onFiles }) {
     window.addEventListener('drop', async (e) => {
         e.preventDefault();   // never let the browser open the file instead of the page
         hide();
-        if (!isFileDrag(e) || !target()) return;
+        if (!isFileDrag(e) || !target() || takeOver?.(e)) return;
         const files = await extractFiles(e.dataTransfer);
         if (files.length) onFiles(files, e);
     }, false);
