@@ -6,9 +6,48 @@ _backend_dir = os.path.dirname(os.path.abspath(__file__))
 if _backend_dir not in sys.path:
     sys.path.insert(0, _backend_dir)
 
+import ctypes
+import handoff
+
+# Windows Single-Instance Mutex
+MUTEX_NAME = "Global\\PyShare_Desktop_App_Mutex"
+ERROR_ALREADY_EXISTS = 183
+SW_RESTORE = 9
+WINDOW_TITLE = "PyShare — High-Speed File Transfer Studio"
+
+def focus_running_window():
+    user32 = ctypes.windll.user32
+    hwnd = user32.FindWindowW(None, WINDOW_TITLE)
+    if hwnd:
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.SetForegroundWindow(hwnd)
+
+def hand_over_and_exit(paths):
+    """PyShare runs already: give it the files, bring it to the front and leave."""
+    if paths and not handoff.send_to_running(paths):
+        ctypes.windll.user32.MessageBoxW(None, "PyShare is not answering, so the files were not shared. "
+                                         "Close PyShare from the icon near the clock and try again.", "PyShare", 0x30)
+    focus_running_window()
+    sys.exit(0)
+
+def is_already_running():
+    if sys.platform != "win32":
+        return False
+    kernel32 = ctypes.WinDLL("kernel32")
+    mutex = kernel32.OpenMutexW(0x00100000, False, MUTEX_NAME)   # SYNCHRONIZE
+    if mutex:
+        kernel32.CloseHandle(mutex)
+    return bool(mutex)
+
+# Explorer starts one process per selected file. Answer those before the slow imports below.
+if __name__ == "__main__" and "--uninstall" not in sys.argv:
+    _paths = handoff.paths_from_args(sys.argv[1:])
+    if _paths and is_already_running():
+        hand_over_and_exit(_paths)
+
+import secrets
 import time
 import threading
-import ctypes
 import webbrowser
 import atexit
 import webview
@@ -18,15 +57,11 @@ try:
 except Exception:
     pystray = None
 import main
+from received_popup import ReceivedPopup, describe, full_screen_app
 
-# Windows Single-Instance Mutex
-MUTEX_NAME = "Global\\PyShare_Desktop_App_Mutex"
-ERROR_ALREADY_EXISTS = 183
-SW_RESTORE = 9
-WINDOW_TITLE = "PyShare — High-Speed File Transfer Studio"
-
-def ensure_single_instance():
-    """Ensure only one instance of PyShare Desktop App runs at any time across platforms."""
+def ensure_single_instance(paths=()):
+    """Ensure only one instance of PyShare Desktop App runs at any time across platforms.
+    A second one passes its paths to the first and exits."""
     if sys.platform != "win32":
         try:
             import tempfile
@@ -46,19 +81,13 @@ def ensure_single_instance():
         # use_last_error makes ctypes capture the error code right after the call;
         # a separate GetLastError() call can see a stale value left by the interpreter.
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        user32 = ctypes.windll.user32
-
         mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
         last_error = ctypes.get_last_error()
         
         if last_error == ERROR_ALREADY_EXISTS:
-            hwnd = user32.FindWindowW(None, WINDOW_TITLE)
-            if hwnd:
-                user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.SetForegroundWindow(hwnd)
-            print("[*] Another instance of PyShare is already running. Focused existing window.")
-            sys.exit(0)
-            
+            print("[*] Another instance of PyShare is already running. Focusing its window.")
+            hand_over_and_exit(list(paths))
+
         return mutex
     except Exception as e:
         print(f"[*] Single-instance check warning: {e}")
@@ -92,9 +121,46 @@ def load_tray_icon_image():
     d.ellipse((6, 6, 58, 58), fill=(0, 240, 255), outline=(100, 200, 255), width=3)
     return img
 
-def start_native_app():
+class AppApi:
+    """What the page in the app window can ask for (window.pywebview.api). Pages never pass or see a path."""
+
+    def pick_files(self):
+        return self._pick(webview.FileDialog.OPEN)
+
+    def pick_folder(self):
+        return self._pick(webview.FileDialog.FOLDER)
+
+    def _pick(self, kind):
+        chosen = webview.windows[0].create_file_dialog(kind, allow_multiple=True)
+        return main.share_paths(chosen) if chosen else None
+
+
+def watch_drops(window):
+    """Share dropped files from where they are: only the app window learns their real paths, a browser never does."""
+    def on_drop(event):
+        # The page decides what a drop means (a drop on the chat is an attachment), see handleHostDrop
+        if not window.evaluate_js("window.takeDropForShared ? window.takeDropForShared() : false"):
+            return
+        files = event.get("dataTransfer", {}).get("files", [])
+        paths = [f["pywebviewFullPath"] for f in files if f.get("pywebviewFullPath")]
+        if paths:
+            main.share_paths(paths)
+        if len(paths) < len(files) or not files:
+            window.evaluate_js("window.dropPathsMissing && window.dropPathsMissing()")
+
+    def on_loaded():
+        try:
+            window.dom.document.events.drop += on_drop
+            window.evaluate_js("window.nativeDrops = true")
+        except Exception as e:
+            print(f"[*] Drops will be copied: {e}")   # the page then uploads them, as in a browser
+
+    window.events.loaded += on_loaded
+
+
+def start_native_app(paths=()):
     # 0. Single instance check
-    instance_mutex = ensure_single_instance()
+    instance_mutex = ensure_single_instance(paths)
 
     # 1. Start PyShare local server in background daemon thread
     server_thread = threading.Thread(target=main.start_server, daemon=True)
@@ -105,6 +171,15 @@ def start_native_app():
         if getattr(main, 'httpd', None) is not None:
             break
         time.sleep(0.1)
+
+    # Later "Share with PyShare" processes find this one through its port and secret
+    main.APP_TOKEN = secrets.token_urlsafe(32)
+    try:
+        handoff.announce_instance(main.ACTUAL_PORT, main.APP_TOKEN)
+    except OSError as e:
+        print(f"[*] Explorer can't reach this PyShare: {e}")
+    if paths:
+        main.queue_shared_paths(list(paths))
 
     window_url = f"http://127.0.0.1:{main.ACTUAL_PORT}/"
     icon_path = get_resource_path("app_icon.ico")
@@ -128,8 +203,12 @@ def start_native_app():
         y=win_y,
         min_size=(1050, 680),
         background_color="#060913",
-        text_select=True
+        text_select=True,
+        js_api=AppApi()
     )
+    watch_drops(window)
+    popup = ReceivedPopup(main.reveal_in_folder, main.open_folder)
+    window.events.closed += popup.close   # PyShare ends with its last window
 
     force_exit = False
     tray_icon = None
@@ -186,6 +265,8 @@ def start_native_app():
                 tray_icon.stop()
         except Exception:
             pass
+        popup.close()
+        handoff.forget_instance(main.APP_TOKEN)
         try:
             main.stop_tunnel()
             if getattr(main, 'zc', None):
@@ -214,8 +295,9 @@ def start_native_app():
     def open_received_folder():
         try:
             rec_dir = getattr(main, 'UPLOAD_DIR', None)
-            if rec_dir and os.path.exists(rec_dir):
-                os.startfile(rec_dir)
+            if rec_dir:
+                os.makedirs(rec_dir, exist_ok=True)
+                main.open_folder(rec_dir)
         except Exception as e:
             print(f"[*] Open folder notice: {e}")
 
@@ -240,7 +322,16 @@ def start_native_app():
             except Exception:
                 pass
 
+    def on_received(batch):
+        if full_screen_app():
+            name, path = describe(batch)[:2]   # Windows holds this one back until the full-screen app is done
+            on_desktop_notification("PyShare — Receive complete", f"{name}\n{path}")
+        else:
+            popup.show(batch)
+
     main.DESKTOP_NOTIFY_HOOK = on_desktop_notification
+    if sys.platform == "win32":
+        main.DESKTOP_RECEIVED_HOOK = on_received   # elsewhere the tray notification names the file and folder
 
     # Initialize System Tray
     tray_icon = None
@@ -281,4 +372,8 @@ def start_native_app():
     sys.exit(0)
 
 if __name__ == "__main__":
-    start_native_app()
+    if "--uninstall" in sys.argv:   # called by the uninstaller, which has already asked about the files
+        delete_files = "--delete-files" in sys.argv
+        main.cleanup_sharing_files(delete_shared=delete_files, delete_received=delete_files, delete_config=True)
+        sys.exit(0)
+    start_native_app(handoff.paths_from_args(sys.argv[1:]))
