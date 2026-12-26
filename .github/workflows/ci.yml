@@ -28,7 +28,7 @@ jobs:
 
       - name: Compile and Lint Python Code
         run: |
-          python -m py_compile backend/main.py backend/app_gui.py run.py
+          python -m py_compile backend/*.py run.py
           echo "✅ Python syntax and compile checks passed!"
 
       - name: Run Complete Feature & Security Test Suite
@@ -56,6 +56,7 @@ jobs:
             "frontend/js/core/actions.js"
             "frontend/js/core/chat.js"
             "frontend/js/core/dialogs.js"
+            "frontend/js/core/drop-files.js"
             "frontend/js/core/feedback-form.js"
             "frontend/js/core/format.js"
             "frontend/js/core/host-name.js"
@@ -69,6 +70,7 @@ jobs:
             "frontend/js/core/toast.js"
             "frontend/js/core/updates.js"
             "frontend/js/core/upload-queue.js"
+            "frontend/js/core/zip.js"
             "frontend/scripts.js"
             "frontend/host_scripts.js"
             "frontend/login.js"
@@ -160,8 +162,15 @@ jobs:
           $dir = "$env:RUNNER_TEMP\PyShareInstalled"
           $setup = Start-Process "dist\PyShare-Setup-v$env:VERSION.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dir`"" -Wait -PassThru
           if ($setup.ExitCode -ne 0) { Write-Error "The installer failed with code $($setup.ExitCode)"; exit 1 }
-          python .github/scripts/smoke_test_app.py "$dir\PyShare.exe" $env:VERSION
+          python .github/scripts/smoke_test_app.py "$dir\PyShare.exe" $env:VERSION "$dir\PyShareSend.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($kind in '*', 'Directory') {
+            $key = "Registry::HKEY_CLASSES_ROOT\$kind\shell\PyShare\command"
+            $command = (Get-ItemProperty -LiteralPath $key).'(default)'
+            if ($command -ne "`"$dir\PyShareSend.exe`" --share `"%1`"") { Write-Error "Right-click entry for ${kind}: $command"; exit 1 }
+          }
+          Start-Process (Get-Item "$dir\unins*.exe").FullName "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
+          if (Test-Path -LiteralPath 'Registry::HKEY_CLASSES_ROOT\*\shell\PyShare') { Write-Error "Uninstalling left the right-click entry"; exit 1 }
 
       - name: Pack the ZIP Files
         if: steps.version.outputs.version != ''

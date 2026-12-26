@@ -9,7 +9,7 @@
 body {
     overflow-x: hidden;
     margin: 0;
-    padding: 0;
+    padding: 0 0 var(--queue-space, 0px);   /* room for the transfer bar, so it never covers the last file */
     width: 100%;
 }
 
@@ -207,6 +207,21 @@ body {
     text-overflow: ellipsis;
     white-space: nowrap;
     max-width: 120px;
+    min-width: 0;
+}
+
+/* Without min-width: 0 a long name made this row wider than the phone, which cut off the rename button and
+   pushed the rename dialog off the screen. */
+.client-status-row > * { min-width: 0; }
+.client-status-row .client-device-pill { flex: 0 1 auto; }
+.client-device-pill svg { flex-shrink: 0; }
+.client-device-icon, .client-device-edit-icon, .client-status-pill .status-dot { flex-shrink: 0; }
+/* Phones: a long name moves to its own line, a short one stays next to the status */
+@media (max-width: 767px) {
+    .client-status-row { flex-wrap: wrap; }
+    .client-status-row .client-status-pill { flex: 1 1 auto !important; }
+    .client-status-row .client-device-pill { flex: 1 1 auto; justify-content: center; max-width: 100%; }
+    .client-status-row .client-device-name { max-width: none; }
 }
 
 /* Upload Card (Touch-Friendly Cyber Glass Dropzone) */

@@ -12,6 +12,7 @@ const PRECACHE_RESOURCES = [
   '/js/core/actions.js',
   '/js/core/chat.js',
   '/js/core/dialogs.js',
+  '/js/core/drop-files.js',
   '/js/core/feedback-form.js',
   '/js/core/format.js',
   '/js/core/host-name.js',

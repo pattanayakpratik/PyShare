@@ -1,9 +1,12 @@
 /* ==========================================================================
    PyShare Host Styles - 3-Column Studio Layout
    Connect (QR, PIN, drop zone) | Files (received + shared) | Live Hub (activity, chat, devices)
+   Used by the app's Host page and by the web version's host screen (index.html), so both look the same.
+   The page layout applies while <html> has the class "host-studio": always on host.html, on the web only
+   while a room is hosted (p2p.js showScreen).
    ========================================================================== */
 
-.app-container {
+.host-studio .app-container {
     width: 100%;
     max-width: 1560px;
     margin: 0 auto;
@@ -11,20 +14,20 @@
 }
 
 /* Grid areas apply to every grid breakpoint (ignored by the phone flex layout) */
-.navbar      { grid-area: nav; }
-.status-bar  { grid-area: stat; }
+.host-studio .navbar      { grid-area: nav; }
+.host-studio .status-bar  { grid-area: stat; }
 .col-connect { grid-area: col-connect; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .col-files   { grid-area: col-files;   display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .col-hub     { grid-area: col-hub;     display: flex; flex-direction: column; min-width: 0; }
 
 /* Desktop & desktop-app window (min 1050px): fixed-height studio, panels scroll internally */
 @media (min-width: 1024px) {
-    html, body {
+    html.host-studio, .host-studio body {
         height: 100%;
         overflow: hidden;
     }
 
-    .app-container {
+    .host-studio .app-container {
         display: grid;
         grid-template-columns: 264px minmax(0, 1fr) 296px;
         grid-template-rows: auto auto minmax(0, 1fr);
@@ -37,23 +40,25 @@
         height: calc(100vh - min(var(--queue-space, 0px), 90px));
         height: calc(100dvh - min(var(--queue-space, 0px), 90px));      /* dvh: tablets in landscape exclude browser toolbars */
         max-height: 100dvh;
+        min-height: 0;
         overflow: hidden;
         gap: 12px;
         padding: 6px 18px 14px 18px;
     }
 
-    .navbar { padding: 4px 0; }
-    .status-bar { margin: -6px 0 0 0; display: flex; justify-content: center; align-items: center; }
-    .status-pill { padding: 4px 14px; font-size: 12px; gap: 8px; }
+    .host-studio .navbar { padding: 4px 0; }
+    .host-studio .status-bar { margin: -6px 0 0 0; display: flex; justify-content: center; align-items: center; }
+    .host-studio .status-pill { min-height: 30px; padding: 4px 14px; font-size: 12px; gap: 8px; }
+    .host-studio [data-chat-entry] { display: none; }   /* the chat is always on screen here (web version) */
     .col-connect, .col-files, .col-hub { height: 100%; min-height: 0; overflow: hidden; }
 }
 
 @media (min-width: 1280px) {
-    .app-container { grid-template-columns: 284px minmax(0, 1fr) 320px; }
+    .host-studio .app-container { grid-template-columns: 284px minmax(0, 1fr) 320px; }
 }
 
 @media (min-width: 1360px) {
-    .app-container {
+    .host-studio .app-container {
         grid-template-columns: 300px minmax(0, 1fr) 360px;
         gap: 14px;
         padding: 6px 24px 16px 24px;
@@ -68,8 +73,8 @@
 
 /* Tablet: Connect + Hub side by side, files full width below */
 @media (max-width: 1023px) and (min-width: 768px) {
-    html, body { overflow-y: auto; }
-    .app-container {
+    html.host-studio, .host-studio body { overflow-y: auto; }
+    .host-studio .app-container {
         display: grid;
         grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
         grid-template-areas:
@@ -88,8 +93,8 @@
 
 /* Phone: single column */
 @media (max-width: 767px) {
-    html, body { overflow-y: auto; }
-    .app-container {
+    html.host-studio, .host-studio body { overflow-y: auto; }
+    .host-studio .app-container {
         display: flex;
         flex-direction: column;
         gap: 14px;
@@ -227,6 +232,8 @@
     display: block;
     border-radius: 10px;
 }
+
+.qr-code-img > svg { width: 100%; height: 100%; display: block; border-radius: 10px; }   /* web version: drawn in the page */
 
 .qr-caption {
     font-size: 11px;
@@ -897,6 +904,6 @@
 }
 
 @media (max-width: 480px) {
-    .app-container { padding: 8px 10px 36px 10px; gap: 10px; }
+    .host-studio .app-container { padding: 8px 10px 36px 10px; gap: 10px; }
     .pin-number-text { font-size: 24px; letter-spacing: 6px; padding-left: 6px; }
 }

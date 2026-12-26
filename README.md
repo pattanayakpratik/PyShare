@@ -41,7 +41,7 @@ PyShare is built around complete flexibility: **downloading an app is 100% optio
 | **Internet / Mobile Data** | Brief handshake (~50 KB) • **0 MB for files on same Wi-Fi** | ❌ **0% Internet needed (Works with Mobile Data OFF)** |
 | **Network** | Any Wi-Fi, Hotspot, 4G/5G | 100% Offline Wi-Fi LAN / Hotspot + Cloudflare Tunnel |
 | **Transfer Speed** | Peer-to-Peer WebRTC DataChannels | Ultra-fast Local Stream (**50–100 MB/s**) |
-| **File Storage** | Direct in-browser download & Lightbox | Auto-saved to customizable `Received_Files`; shared files staged directly on-the-fly |
+| **File Storage** | Direct in-browser download & Lightbox | Received files go to `Downloads\PyShare`; shared files stay where they are, nothing is copied |
 | **Chat & Clipboard** | Quick Chat between devices (links, 1-tap Copy) | Quick Chat + 1-click Windows clipboard push |
 
 > [!TIP]
@@ -68,6 +68,17 @@ PyShare is built around complete flexibility: **downloading an app is 100% optio
 ---
 
 <span id="whats-new"></span>
+## 🆕 What's New in v5.1.0
+
+- 📤 **Share from anywhere**: right-click a file or folder and choose "Share with PyShare" (Windows 11: under "Show more options"). PyShare opens by itself if it was closed.
+- ⚡ **No more copies**: files dropped or picked in the app are shared from where they are, so big videos are ready at once and take no extra space. Removing one from Shared never deletes your original.
+- 📥 **Received files are in `Downloads\PyShare`**. Files received earlier stay in `PyShare_Files` on the Desktop.
+- 🔔 **"Receive complete" popup**: the file's name and place, with Open and Show in folder. A whole selection gives one popup.
+- 🔁 **Shared list is remembered** when PyShare restarts.
+- 🔒 Connected devices no longer get the folder paths of this PC along with the file list.
+
+---
+
 ## 🆕 What's New in v5.0.0
 
 - 📷 **QR code stays inside the app**: made in memory in PyShare's own style, never saved as a file in your folder.
@@ -146,7 +157,7 @@ PyShare is built around complete flexibility: **downloading an app is 100% optio
 - ⚡ **Direct File Staging Engine:**
   - **Share specific files, not whole folders:** Drag and drop files from Windows Explorer or click `Select Files` to choose what to share.
   - **Zero File Duplication:** Files stream directly from their original disk paths on-the-fly without copy delay.
-  - **Dedicated Download Destination:** Clear separation between file choosing (drag & drop staging without folder clutter) and file downloading (customizable `Received_Files` directory with 1-click `📂 Open Folder` in Windows Explorer).
+  - **Dedicated Download Destination:** Clear separation between file choosing (drag & drop staging without folder clutter) and file downloading (`Downloads\PyShare` with 1-click `📂 Open Folder` in Windows Explorer).
 - 📱 **Dual Host & Client Mode in Desktop App:**
   - Easily switch between Host Mode (sharing files, generating QR codes and 4-digit PINs) and Client Mode (auto-discovering local PyShare hosts via mDNS zeroconf, downloading files, and sending uploads).
 - 📋 **Universal Bidirectional Clipboard:**
@@ -229,7 +240,7 @@ PyShare is built around complete flexibility: **downloading an app is 100% optio
 ## ⚡ Key Features
 
 - **🎨 Modern Dark Navy Studio Aesthetic:** Clean, balanced interface matching desktop workstation standards and touch-friendly mobile conventions.
-- **⚡ Direct File Staging Engine:** Drag & drop or select files and folders from anywhere on your PC without copying or duplicating them into a shared folder, plus customizable `Received_Files` storage for incoming downloads.
+- **⚡ Direct File Staging Engine:** Drag & drop or select files and folders from anywhere on your PC without copying or duplicating them into a shared folder, plus a "Receive complete" popup with **Open** and **Show in folder** for incoming files (saved in `Downloads\PyShare`).
 - **⚡ Zero Configuration:** Auto-detects your primary physical network adapter (skips virtual/WSL bridges), finds open ports (8010–8020), and launches your browser on startup.
 - **🔒 Rotating PIN Security:** Dual-grace 30-second PIN rollover prevents unauthorized access while ensuring no accidental lockouts during typing.
 - **🛡️ 100% Private:** In local mode, all data travels straight across your Wi-Fi or phone hotspot without touching any external cloud servers.
@@ -285,7 +296,7 @@ flowchart TD
         B -->|"Local Discovery"| D["Zeroconf mDNS: _pyshare._tcp.local"]
         B -->|"Security"| E["Dual-Grace PIN Rotator: 30s TTL"]
         B -->|"Real-time Push"| F["Server-Sent Events: /api/events"]
-        B -->|"Storage Manager"| G["Customizable Received_Files Storage"]
+        B -->|"Storage Manager"| G["Received files: Downloads/PyShare"]
         H["Mobile Device"] -->|"Scan QR & PIN"| B
     end
 
@@ -322,8 +333,8 @@ flowchart TD
 3. Enter the **4-digit PIN** displayed on the Host screen.
 
 ### 3. Share Files &amp; Clipboard
-* **Direct File Staging (Host):** In the Host Studio (Desktop App or Web), drag & drop any files or folders from anywhere on your PC directly into the dropzone (or click **Select Files / Folders**). PyShare stages your files instantly without copying or duplicating them on disk!
-* **Send to Host (Client):** On the Client device, tap **Browse Files** or drag files into the upload zone. Files are saved directly into the Host's configured **Received_Files** folder (default: `Desktop/PyShare_Files/Received_Files`, customizable anytime via **📁 Change** in the Desktop App).
+* **Share from anywhere (Host):** Right-click any file or folder in File Explorer and choose **Share with PyShare** (Windows 11: under **Show more options**), or drag & drop it into the app window, or click **Select Files / Folder**. For more than 15 files at once use **Send to → PyShare**. Nothing is copied, so even big videos are ready at once.
+* **Send to Host (Client):** On the Client device, tap **Browse Files** or drag files into the upload zone. Files are saved in `Downloads\PyShare` on the Host, and a popup there offers **Open** and **Show in folder**.
 * **Download from Host:** Tap any staged file to preview, download individually, or tap **📦 ZIP All** to stream all shared files as a compressed archive.
 * **Universal Clipboard:** Tap **📋** in the top navigation bar to view, copy, or beam text. On Host, click **"📋 Push Host Clipboard"** to send your Windows clipboard instantly!
 * **Need Internet Sharing?** Click **"🌐 Enable Internet"** on the Host to generate an instant Cloudflare tunnel for clients on cellular/mobile data.

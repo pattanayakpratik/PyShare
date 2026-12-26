@@ -84,7 +84,43 @@ function copyHostIp() {
 }
 window.copyHostIp = copyHostIp;
 
-// Host uploads land directly into Shared_Files
+// In the app window, files are shared from where they are: Python opens the file dialog and learns the real paths
+// of dropped files (watch_drops in app_gui.py). A browser never tells a page those paths, so there the files are
+// copied into PyShare's own folder instead.
+let nativeDialogOpen = false;
+window.pickNatively = function(inputId) {
+    const api = window.pywebview?.api;
+    const pick = { fileInput: api?.pick_files, folderInput: api?.pick_folder }[inputId];
+    if (!pick) return false;
+    if (!nativeDialogOpen) {
+        nativeDialogOpen = true;
+        pick()
+            .catch(() => showToast('Could not open the file window. Drop the files here instead.', 'error'))
+            .finally(() => { nativeDialogOpen = false; });
+    }
+    return true;
+};
+
+let dropForShared = false;
+window.handleNativeDrop = function() {
+    if (!window.nativeDrops) return false;
+    dropForShared = true;
+    return true;
+};
+window.takeDropForShared = function() {   // called by the app right after a drop
+    const mine = dropForShared;
+    dropForShared = false;
+    return mine;
+};
+window.dropPathsMissing = () => showToast('Some dropped items are not files on this PC. Save them first, then share them.', 'warning');
+
+function showSharedResult({ added, already, name, full, limit }) {
+    if (full) showToast(`Shared the first ${limit} files. That is the most PyShare can share at once.`, 'warning');
+    else if (added) showToast(added === 1 ? `Sharing ${name}` : `Sharing ${added} files`, 'success');
+    else showToast(already ? 'Already in Shared' : 'No files found to share', 'info');
+}
+
+// Browser uploads from the Host land in PyShare's shared folder
 window.handleFilesCustom = function(files) {
     uploadManager.addFiles(files, '/?dest=host');
 };
@@ -326,7 +362,14 @@ function setupHostSSE(es) {
         } catch (err) {}
     });
 
-    // 7. A knock ended elsewhere: the guest cancelled or left the page, it timed out, or another Host window answered
+    // 7. Files shared from where they are: dropped or picked in the app window, or sent from Explorer
+    es.addEventListener('shared_paths', (e) => {
+        try {
+            showSharedResult(JSON.parse(e.data));
+        } catch (err) {}
+    });
+
+    // 8. A knock ended elsewhere: the guest cancelled or left the page, it timed out, or another Host window answered
     es.addEventListener('join_request_closed', (e) => {
         try {
             const d = JSON.parse(e.data);

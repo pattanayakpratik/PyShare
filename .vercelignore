@@ -18,7 +18,6 @@ tests/
 # on the web. The web version is the P2P page (index.html) + the guide, with their shared files.
 frontend/host.html
 frontend/host_scripts.js
-frontend/host_styles.css
 frontend/client.html
 frontend/login.html
 frontend/landing.html

@@ -31,6 +31,8 @@ SharedFiles/From_PC/*
 build/
 dist/
 installer/*
+!installer/pyshare_installer.iss
+!installer/PyShareSend.cs
 # Ignore auto-generated configuration files but keep project spec & version info
 *.spec
 !backend/PyShare.spec
