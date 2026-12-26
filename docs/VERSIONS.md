@@ -27,16 +27,17 @@ what each one can do, and which files belong to it.
 
 | Feature | Desktop app | Phone page | Web version |
 | :--- | :---: | :---: | :---: |
-| Send files | ✅ add to "Shared" (files stay where they are on the PC, no copy) | ✅ send to the PC | ✅ to everyone in the room |
+| Send files | ✅ add to "Shared" (files stay where they are on the PC, no copy; opened in a normal browser instead of the app window, it makes a copy) | ✅ send to the PC | ✅ to everyone in the room |
 | Send a whole folder (button, or drop it anywhere on the page) | ✅ | ✅ | ✅ |
-| Receive files | ✅ saved to `Received_Files` | ✅ download from the PC's shared list | ✅ download in the browser |
+| Receive files | ✅ saved to `Downloads\PyShare`, popup with Open / Show in folder | ✅ download from the PC's shared list | ✅ download in the browser |
 | Preview (images, video, text) | ✅ | ✅ | ✅ host: always · guest: once the file is downloaded (it's on the other device until then) |
 | Search in the file lists | ✅ | ✅ | ✅ |
 | ZIP all | ✅ | ✅ | ✅ made in the browser (guest: up to 1.5 GB) |
 | Remove a file from "Shared" / "Received" | ✅ | ➖ | ✅ host (the copy in Downloads stays) |
 | Transfer bar (progress, time left, speed; starts small, tap it to see every file) | ✅ | ✅ | ✅ |
 | Cancel a transfer (✕ per file, "Cancel all") | ✅ uploads | ✅ uploads (downloads: the browser's own cancel) | ✅ sending and receiving; the other device is told. Tapping the download ring also cancels (asks first) |
-| Open folder in File Explorer | ✅ | ➖ (phone) | ➖ (browser) |
+| Share from File Explorer (right-click → "Share with PyShare", or Send to) | ✅ installed version | ➖ (needs an app: planned APK) | ➖ (browser) |
+| Open folder in File Explorer, show one file in its folder | ✅ | ➖ (phone) | ➖ (browser) |
 
 ### Chat
 
