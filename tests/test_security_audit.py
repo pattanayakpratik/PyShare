@@ -494,6 +494,50 @@ class TestPyShareSecurityAudit(unittest.TestCase):
         self.assertNotEqual(res.getheader("Content-Type"), "image/png", "Legacy /qrcode.png still served")
         print("  [PASS] SEC-18: Host QR (carries the PIN) is Host-only")
 
+    def test_sec_19_files_shared_by_path_only_by_the_app_itself(self):
+        """SEC-19: /api/share_paths names files by path, so a phone, a website or another program on this PC must
+        not be able to use it, and the file list must not tell phones where files are on this PC."""
+        own = {"X-PyShare-App": "app-secret"}
+        body = json.dumps({"paths": [self.secret_file]})
+
+        def post(headers):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            conn.request("POST", "/api/share_paths", body=body, headers={"Content-Type": "application/json", **headers})
+            res = conn.getresponse()
+            res.read()
+            conn.close()
+            return res.status
+        saved = main.APP_TOKEN
+        try:
+            main.APP_TOKEN = ""   # not the desktop app: always off
+            for headers in ({}, {"X-PyShare-App": ""}, own):
+                self.assertEqual(post(headers), 403)
+            main.APP_TOKEN = "app-secret"
+            for who, headers in {"no secret": {}, "wrong secret": {"X-PyShare-App": "app-secreT"}, "non-ASCII secret": {"X-PyShare-App": "\xe9"},
+                                 "website": {**own, "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+                                 "tunnel visitor": {**own, "CF-Connecting-IP": "203.0.113.50"},
+                                 "phone": {**own, "X-Forwarded-For": "10.77.0.19"}}.items():
+                self.assertIn(post(headers), (401, 403), who)
+            time.sleep(0.6)
+            self.assertEqual(main.STAGED_FILES, {}, "A refused request still shared the file")
+
+            self.assertEqual(post(own), 200)
+            deadline = time.time() + 5
+            while not main.STAGED_FILES and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual([i["path"] for i in main.STAGED_FILES.values()], [self.secret_file])
+            listed = json.dumps(main.get_files_data())
+            self.assertIn(os.path.basename(self.secret_file), listed)
+            self.assertNotIn(os.path.basename(self.test_dir), listed, "Folder paths of this PC sent to phones")
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            conn.request("GET", f"/api/open?folder=shared&file={os.path.basename(self.secret_file)}", headers={"X-Forwarded-For": "10.77.0.19"})
+            self.assertIn(conn.getresponse().status, (401, 403), "A phone could open windows on this PC")
+            conn.close()
+        finally:
+            main.APP_TOKEN = saved
+            main.STAGED_FILES.clear()
+        print("  [PASS] SEC-19: Only the app itself can share a file by its path; paths stay on this PC")
+
     def test_sec_16_inline_handlers_never_splice_quoted_values(self):
         """SEC-16: Frontend inline on*="..." handlers must pass values via jsArg(), never '${...}'.
 
